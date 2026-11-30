@@ -376,7 +376,7 @@ fn refine_partition(
                 touched_communities.clear();
 
                 view.for_each_neighbor(node, |neighbor, weight| {
-                    if parent_partition[neighbor] != parent_community {
+                    if neighbor == node || parent_partition[neighbor] != parent_community {
                         return;
                     }
                     let neighbor_community = refined_partition[neighbor];

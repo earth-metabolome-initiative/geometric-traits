@@ -355,3 +355,62 @@ fn test_louvain_progress_variant_matches_plain_result() {
     assert_eq!(plain.final_partition(), with_progress.final_partition());
     assert_eq!(plain.levels().len(), with_progress.levels().len());
 }
+
+/// A path `0 - 1 - ... - (node_count - 1)` with unit weights.
+fn build_path_graph(node_count: usize) -> WeightedMatrix {
+    build_undirected_weighted_graph(
+        node_count,
+        (0..node_count - 1).map(|node| (node, node + 1, 1.0)).collect(),
+    )
+}
+
+fn number_of_communities(partition: &[usize]) -> usize {
+    partition.iter().copied().max().map_or(0, |max| max + 1)
+}
+
+#[test]
+fn test_louvain_merges_nodes_with_self_loops_below_the_resolution_threshold() {
+    // Two nodes with self-loops of weight 2 joined by an edge of weight 1.
+    // Merging them scores 1 - gamma, keeping them apart 2/3 - gamma/2, so they
+    // belong together exactly when gamma < 2/3.
+    let graph = build_undirected_weighted_graph(2, vec![(0, 0, 2.0), (1, 1, 2.0), (0, 1, 1.0)]);
+
+    let merged =
+        Louvain::<usize>::louvain(&graph, &LouvainConfig { resolution: 0.5, ..Default::default() })
+            .unwrap();
+    assert_eq!(merged.final_partition(), &[0, 0]);
+    assert!((merged.final_modularity() - 0.5).abs() <= 1.0e-12);
+
+    let apart =
+        Louvain::<usize>::louvain(&graph, &LouvainConfig { resolution: 1.0, ..Default::default() })
+            .unwrap();
+    assert_eq!(apart.final_partition(), &[0, 1]);
+}
+
+#[test]
+fn test_louvain_path_coarsens_as_the_resolution_falls() {
+    let graph = build_path_graph(12);
+    let mut previous_communities = usize::MAX;
+
+    for resolution in [2.0, 1.0, 0.5, 0.1, 0.05] {
+        let config = LouvainConfig { resolution, ..LouvainConfig::default() };
+        let result = Louvain::<usize>::louvain(&graph, &config).unwrap();
+        let single_community =
+            UndirectedModularity::<usize>::undirected_modularity(&graph, &[0; 12], resolution)
+                .unwrap();
+        let communities = number_of_communities(result.final_partition());
+
+        assert!(
+            result.final_modularity() >= single_community - 1.0e-12,
+            "resolution {resolution}: {} below the single community's {single_community}",
+            result.final_modularity(),
+        );
+        assert!(
+            communities <= previous_communities,
+            "resolution {resolution}: {communities} communities after {previous_communities}",
+        );
+        previous_communities = communities;
+    }
+
+    assert_eq!(previous_communities, 1);
+}

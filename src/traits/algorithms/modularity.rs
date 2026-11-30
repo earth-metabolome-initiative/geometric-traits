@@ -295,6 +295,11 @@ impl<'graph> UndirectedView<'graph> {
     /// Greedy local-moving phase: repeatedly assigns each node to the
     /// neighboring community that most increases modularity, breaking ties
     /// toward the smaller community id.
+    ///
+    /// Self-loops are skipped. A self-loop is internal to whichever community
+    /// the node joins, so it adds the same constant to every candidate's gain
+    /// and cancels in the comparison, while its weight already enters the null
+    /// model through the node's degree.
     pub(crate) fn local_moving(
         &self,
         config: LocalMovingConfig,
@@ -330,6 +335,9 @@ impl<'graph> UndirectedView<'graph> {
                 touched_communities.clear();
 
                 self.for_each_neighbor(node, |neighbor, weight| {
+                    if neighbor == node {
+                        return;
+                    }
                     let neighbor_community = partition[neighbor];
                     if weights_to_communities[neighbor_community] == 0.0 {
                         touched_communities.push(neighbor_community);
