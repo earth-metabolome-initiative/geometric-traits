@@ -19,6 +19,11 @@
 //! non-equivalence but is not necessarily a Delta-Y exchange in the
 //! Whitney sense.
 //!
+//! Equal degree sequences do not prove that a vertex mapping induces the edge
+//! correspondence. A triangle matched to a claw in one component and a claw
+//! matched to a triangle in another leave both sequences equal, so
+//! [`McesBuilder`](super::mces::McesBuilder) tests the vertex mapping itself.
+//!
 //! # Complexity
 //! `edge_subgraph_degree_sequence`: O(|edges| + V) time, O(V) space.
 //!

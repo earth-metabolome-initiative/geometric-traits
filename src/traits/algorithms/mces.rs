@@ -37,6 +37,7 @@ use super::{
     },
     modular_product::{ModularProduct, ModularProductGraph},
     node_ordering::{DegreeScorer, DescendingScoreSorter, NodeSorter, PageRankScorer},
+    vertex_match_inference::shared_endpoint,
     weighted_assignment::Crouse,
 };
 use crate::{
@@ -196,36 +197,16 @@ impl<V1, V2, F: Fn(Option<V1>, Option<V2>) -> bool> McesEdgeComparator<V1, V2>
 // Delta-Y detection helpers
 // ============================================================================
 
-/// Computes the sorted degree sequence of an edge-induced subgraph.
-fn mces_degree_sequence<N: Copy + AsPrimitive<usize>>(
-    num_vertices: usize,
-    edges: &[(N, N)],
-) -> Vec<usize> {
-    let mut counts = vec![0usize; num_vertices];
-    for &(u, v) in edges {
-        counts[u.as_()] += 1;
-        counts[v.as_()] += 1;
-    }
-    let mut seq: Vec<usize> = counts.into_iter().filter(|&d| d > 0).collect();
-    seq.sort_unstable();
-    seq
+/// Second-graph vertices that a first-graph vertex may map to.
+#[derive(Clone, Copy)]
+enum VertexImage {
+    Unconstrained,
+    EitherEndpoint(usize, usize),
+    Fixed(usize),
 }
 
-/// Returns `true` if the two matched edge-induced subgraphs exhibit a Delta-Y
-/// exchange (different degree sequences in the original graphs).
-fn has_delta_y_on_edges<N: Copy + AsPrimitive<usize>>(
-    first_edges: &[(N, N)],
-    second_edges: &[(N, N)],
-    num_vertices_first: usize,
-    num_vertices_second: usize,
-) -> bool {
-    mces_degree_sequence(num_vertices_first, first_edges)
-        != mces_degree_sequence(num_vertices_second, second_edges)
-}
-
-/// Returns `true` if the modular-product clique exhibits a Delta-Y exchange
-/// when mapped back to the original graphs.
-fn clique_has_delta_y<N: Copy + AsPrimitive<usize>>(
+/// Whether a one-to-one vertex mapping induces the clique's matched edge pairs.
+fn clique_has_vertex_mapping<N: Copy + AsPrimitive<usize>>(
     clique: &[usize],
     vertex_pairs: &[(usize, usize)],
     first_edge_map: &[(N, N)],
@@ -233,11 +214,44 @@ fn clique_has_delta_y<N: Copy + AsPrimitive<usize>>(
     num_vertices_first: usize,
     num_vertices_second: usize,
 ) -> bool {
-    let first_edges: Vec<(N, N)> =
-        clique.iter().map(|&v| first_edge_map[vertex_pairs[v].0]).collect();
-    let second_edges: Vec<(N, N)> =
-        clique.iter().map(|&v| second_edge_map[vertex_pairs[v].1]).collect();
-    has_delta_y_on_edges(&first_edges, &second_edges, num_vertices_first, num_vertices_second)
+    let mut images = vec![VertexImage::Unconstrained; num_vertices_first];
+    for &product_vertex in clique {
+        let (first_edge, second_edge) = vertex_pairs[product_vertex];
+        let (first_source, first_destination) = first_edge_map[first_edge];
+        let (second_source, second_destination) = second_edge_map[second_edge];
+        let second_endpoints = (second_source.as_(), second_destination.as_());
+        for first_endpoint in [first_source.as_(), first_destination.as_()] {
+            let image = &mut images[first_endpoint];
+            *image = match *image {
+                VertexImage::Unconstrained => {
+                    VertexImage::EitherEndpoint(second_endpoints.0, second_endpoints.1)
+                }
+                VertexImage::EitherEndpoint(left, right) => {
+                    match shared_endpoint((left, right), second_endpoints) {
+                        Some(shared) => VertexImage::Fixed(shared),
+                        None => return false,
+                    }
+                }
+                VertexImage::Fixed(fixed)
+                    if fixed == second_endpoints.0 || fixed == second_endpoints.1 =>
+                {
+                    VertexImage::Fixed(fixed)
+                }
+                VertexImage::Fixed(_) => return false,
+            };
+        }
+    }
+
+    // Leaf images cannot collide in a clique, so only fixed images are tested.
+    let mut is_image = vec![false; num_vertices_second];
+    for image in images {
+        if let VertexImage::Fixed(second_vertex) = image
+            && core::mem::replace(&mut is_image[second_vertex], true)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // ============================================================================
@@ -1648,9 +1662,11 @@ impl<'g, G, PF, XC, EC, D, R> McesBuilder<'g, G, PF, XC, EC, D, R> {
 
     /// Enables or disables Delta-Y exchange filtering (default: enabled).
     ///
-    /// When enabled, cliques whose matched edge subgraphs have different sorted
-    /// degree sequences in the two original graphs are discarded. This catches
-    /// the Whitney K₃/K₁,₃ exception.
+    /// When enabled, cliques whose matched edge pairs are not induced by a
+    /// one-to-one vertex mapping are discarded. This catches the Whitney
+    /// K₃/K₁,₃ exception in every matched fragment, and the edge
+    /// correspondences of the paw, K₄ minus an edge and K₄ that no vertex
+    /// mapping induces.
     #[must_use]
     pub fn with_delta_y(mut self, enabled: bool) -> Self {
         self.delta_y = enabled;
@@ -1850,7 +1866,7 @@ where
                 self.search_budget,
                 |clique| {
                     !self.delta_y
-                        || !clique_has_delta_y(
+                        || clique_has_vertex_mapping(
                             clique,
                             &mp_vertex_pairs,
                             lg1.edge_map(),
@@ -1863,7 +1879,7 @@ where
         } else {
             accepted_cliques(&mp_matrix, self.search_mode, self.search_budget, |clique| {
                 !self.delta_y
-                    || !clique_has_delta_y(
+                    || clique_has_vertex_mapping(
                         clique,
                         &mp_vertex_pairs,
                         lg1.edge_map(),
@@ -2092,7 +2108,7 @@ where
                 self.search_budget,
                 |clique| {
                     !self.delta_y
-                        || !clique_has_delta_y(
+                        || clique_has_vertex_mapping(
                             clique,
                             &mp_vertex_pairs,
                             lg1.edge_map(),
@@ -2105,7 +2121,7 @@ where
         } else {
             accepted_cliques(&mp_matrix, self.search_mode, self.search_budget, |clique| {
                 !self.delta_y
-                    || !clique_has_delta_y(
+                    || clique_has_vertex_mapping(
                         clique,
                         &mp_vertex_pairs,
                         lg1.edge_map(),
