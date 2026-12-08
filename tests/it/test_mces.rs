@@ -11,6 +11,9 @@ use geometric_traits::{
         algorithms::randomized_graphs::*,
     },
 };
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
+
+use crate::support::mces_oracle::{LabeledEdge, maximum_common_edge_subgraph_size};
 
 type UndirectedGraph = SymmetricCSR2D<CSR2D<usize, usize, usize>>;
 
@@ -1050,16 +1053,8 @@ fn test_mces_delta_y_opposite_exchanges_keep_one_to_one_vertex_matches() {
             let context = format!("search_mode={search_mode:?} use_partition={use_partition}");
 
             assert_eq!(result.matched_edges().len(), 6, "{context}");
-            let images: BTreeMap<usize, usize> = result.vertex_matches().iter().copied().collect();
-            let distinct_images: BTreeSet<usize> = images.values().copied().collect();
-            assert_eq!(distinct_images.len(), 7, "{context}");
-            for &((first_source, first_destination), second_edge) in result.matched_edges() {
-                let mut mapped_edge = [images[&first_source], images[&first_destination]];
-                mapped_edge.sort_unstable();
-                let mut expected_edge = [second_edge.0, second_edge.1];
-                expected_edge.sort_unstable();
-                assert_eq!(mapped_edge, expected_edge, "{context}");
-            }
+            assert_eq!(result.vertex_matches().len(), 7, "{context}");
+            assert_vertex_matches_induce_matched_edges(&result, &context);
         }
     }
 }
@@ -1088,6 +1083,84 @@ fn test_labeled_mces_delta_y_paw_with_exchanged_bond_orders() {
                     3,
                     "search_mode={search_mode:?} use_partition={use_partition}"
                 );
+            }
+        }
+    }
+}
+
+fn assert_vertex_matches_induce_matched_edges(result: &McesResult<usize>, context: &str) {
+    let images: BTreeMap<usize, usize> = result.vertex_matches().iter().copied().collect();
+    let distinct_images: BTreeSet<usize> = images.values().copied().collect();
+    assert_eq!(images.len(), result.vertex_matches().len(), "{context}");
+    assert_eq!(distinct_images.len(), images.len(), "{context}");
+    for &((first_source, first_destination), second_edge) in result.matched_edges() {
+        let image = |vertex: usize| {
+            *images.get(&vertex).unwrap_or_else(|| panic!("{vertex} unmatched, {context}"))
+        };
+        let mut mapped_edge = [image(first_source), image(first_destination)];
+        mapped_edge.sort_unstable();
+        let mut expected_edge = [second_edge.0, second_edge.1];
+        expected_edge.sort_unstable();
+        assert_eq!(mapped_edge, expected_edge, "{context}");
+    }
+}
+
+fn random_small_colored_graph(
+    rng: &mut SmallRng,
+    color_count: usize,
+    label_count: u8,
+) -> (Vec<Color>, Vec<LabeledEdge>) {
+    let order = rng.random_range(1..=7);
+    let density = rng.random_range(30..80);
+    let colors =
+        (0..order).map(|_| [Color::Red, Color::Green][rng.random_range(0..color_count)]).collect();
+    let mut edges = Vec::new();
+    for source in 0..order {
+        for destination in source + 1..order {
+            if rng.random_range(0..100) < density {
+                edges.push((source, destination, rng.random_range(1..=label_count)));
+            }
+        }
+    }
+    (colors, edges)
+}
+
+#[test]
+fn test_labeled_mces_matches_exhaustive_oracle_on_small_graphs() {
+    let mut rng = SmallRng::seed_from_u64(0x0dd_ba11);
+
+    for case in 0..400 {
+        let color_count = rng.random_range(1..=2);
+        let label_count = rng.random_range(1..=2);
+        let (first_colors, first_edges) =
+            random_small_colored_graph(&mut rng, color_count, label_count);
+        let (second_colors, second_edges) =
+            random_small_colored_graph(&mut rng, color_count, label_count);
+        let expected = maximum_common_edge_subgraph_size(
+            &first_colors,
+            &first_edges,
+            &second_colors,
+            &second_edges,
+        );
+        let instance = format!(
+            "case={case} first={first_colors:?} {first_edges:?} \
+             second={second_colors:?} {second_edges:?}"
+        );
+        let first = build_colored_graph(&first_colors, first_edges);
+        let second = build_colored_graph(&second_colors, second_edges);
+
+        for search_mode in [McesSearchMode::PartialEnumeration, McesSearchMode::AllBest] {
+            for use_partition in [true, false] {
+                let result = McesBuilder::new(&first, &second)
+                    .with_search_mode(search_mode)
+                    .with_partition(use_partition)
+                    .compute_labeled();
+                let context =
+                    format!("{instance} search_mode={search_mode:?} use_partition={use_partition}");
+
+                assert!(result.search_completed(), "{context}");
+                assert_eq!(result.matched_edges().len(), expected, "{context}");
+                assert_vertex_matches_induce_matched_edges(&result, &context);
             }
         }
     }
