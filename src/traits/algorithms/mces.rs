@@ -37,7 +37,6 @@ use super::{
     },
     modular_product::{ModularProduct, ModularProductGraph},
     node_ordering::{DegreeScorer, DescendingScoreSorter, NodeSorter, PageRankScorer},
-    vertex_match_inference::shared_endpoint,
     weighted_assignment::Crouse,
 };
 use crate::{
@@ -197,14 +196,6 @@ impl<V1, V2, F: Fn(Option<V1>, Option<V2>) -> bool> McesEdgeComparator<V1, V2>
 // Delta-Y detection helpers
 // ============================================================================
 
-/// Second-graph vertices that a first-graph vertex may map to.
-#[derive(Clone, Copy)]
-enum VertexImage {
-    Unconstrained,
-    EitherEndpoint(usize, usize),
-    Fixed(usize),
-}
-
 /// Whether a one-to-one vertex mapping induces the clique's matched edge pairs.
 fn clique_has_vertex_mapping<N: Copy + AsPrimitive<usize>>(
     clique: &[usize],
@@ -214,40 +205,35 @@ fn clique_has_vertex_mapping<N: Copy + AsPrimitive<usize>>(
     num_vertices_first: usize,
     num_vertices_second: usize,
 ) -> bool {
-    let mut images = vec![VertexImage::Unconstrained; num_vertices_first];
+    // Candidate images per first-graph vertex, equal once the image is fixed.
+    let mut images: Vec<Option<(usize, usize)>> = vec![None; num_vertices_first];
     for &product_vertex in clique {
         let (first_edge, second_edge) = vertex_pairs[product_vertex];
         let (first_source, first_destination) = first_edge_map[first_edge];
         let (second_source, second_destination) = second_edge_map[second_edge];
         let second_endpoints = (second_source.as_(), second_destination.as_());
+        let on_second_edge =
+            |vertex: usize| vertex == second_endpoints.0 || vertex == second_endpoints.1;
         for first_endpoint in [first_source.as_(), first_destination.as_()] {
             let image = &mut images[first_endpoint];
-            *image = match *image {
-                VertexImage::Unconstrained => {
-                    VertexImage::EitherEndpoint(second_endpoints.0, second_endpoints.1)
-                }
-                VertexImage::EitherEndpoint(left, right) => {
-                    match shared_endpoint((left, right), second_endpoints) {
-                        Some(shared) => VertexImage::Fixed(shared),
-                        None => return false,
+            *image = Some(match *image {
+                None => second_endpoints,
+                Some((left, right)) => {
+                    match (on_second_edge(left), on_second_edge(right)) {
+                        (true, true) => (left, right),
+                        (true, false) => (left, left),
+                        (false, true) => (right, right),
+                        (false, false) => return false,
                     }
                 }
-                VertexImage::Fixed(fixed)
-                    if fixed == second_endpoints.0 || fixed == second_endpoints.1 =>
-                {
-                    VertexImage::Fixed(fixed)
-                }
-                VertexImage::Fixed(_) => return false,
-            };
+            });
         }
     }
 
     // Leaf images cannot collide in a clique, so only fixed images are tested.
     let mut is_image = vec![false; num_vertices_second];
-    for image in images {
-        if let VertexImage::Fixed(second_vertex) = image
-            && core::mem::replace(&mut is_image[second_vertex], true)
-        {
+    for (left, right) in images.into_iter().flatten() {
+        if left == right && core::mem::replace(&mut is_image[left], true) {
             return false;
         }
     }
