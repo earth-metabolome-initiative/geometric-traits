@@ -9,6 +9,7 @@ pub mod fixture_io;
 pub mod k23_homeomorph_fixture;
 pub mod k33_homeomorph_fixture;
 pub mod max_matching_oracle;
+pub mod mces_oracle;
 pub mod minimum_cost_balanced_flow_oracle;
 pub mod minimum_cycle_basis_fixture;
 pub mod minimum_spanning_tree_fixture;
