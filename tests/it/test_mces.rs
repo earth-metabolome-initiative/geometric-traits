@@ -1,6 +1,8 @@
 //! Integration tests for the MCES builder.
 #![cfg(feature = "std")]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use geometric_traits::{
     impls::{CSR2D, EdgeContexts, SortedVec, SquareCSR2D, SymmetricCSR2D, ValuedCSR2D},
     prelude::*,
@@ -986,4 +988,107 @@ fn test_mces_delta_y_paths_no_false_positive() {
     let result = McesBuilder::new(&g1, &g2).with_delta_y(true).compute_unlabeled();
 
     assert_eq!(result.matched_edges().len(), 3);
+}
+
+fn triangle_and_claw_fragments() -> (ColoredGraph, ColoredGraph) {
+    let triangle_then_claw = build_colored_graph(
+        &[
+            Color::Red,
+            Color::Red,
+            Color::Red,
+            Color::Green,
+            Color::Green,
+            Color::Green,
+            Color::Green,
+        ],
+        vec![(0, 1, 1), (0, 2, 1), (1, 2, 1), (3, 4, 1), (4, 5, 1), (4, 6, 1)],
+    );
+    let claw_then_triangle = build_colored_graph(
+        &[Color::Red, Color::Red, Color::Red, Color::Red, Color::Green, Color::Green, Color::Green],
+        vec![(0, 1, 1), (1, 2, 1), (1, 3, 1), (4, 5, 1), (4, 6, 1), (5, 6, 1)],
+    );
+    (triangle_then_claw, claw_then_triangle)
+}
+
+#[test]
+fn test_labeled_mces_delta_y_opposite_exchanges_across_fragments() {
+    // A triangle and a claw share at most a two-edge path.
+    let (triangle_then_claw, claw_then_triangle) = triangle_and_claw_fragments();
+
+    for (first, second) in
+        [(&triangle_then_claw, &claw_then_triangle), (&claw_then_triangle, &triangle_then_claw)]
+    {
+        for search_mode in [McesSearchMode::PartialEnumeration, McesSearchMode::AllBest] {
+            for use_partition in [true, false] {
+                let result = McesBuilder::new(first, second)
+                    .with_search_mode(search_mode)
+                    .with_partition(use_partition)
+                    .compute_labeled();
+
+                assert!(result.search_completed());
+                assert_eq!(
+                    result.matched_edges().len(),
+                    4,
+                    "search_mode={search_mode:?} use_partition={use_partition}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_mces_delta_y_opposite_exchanges_keep_one_to_one_vertex_matches() {
+    // Without labels each fragment matches its twin in the other graph.
+    let (triangle_then_claw, claw_then_triangle) = triangle_and_claw_fragments();
+
+    for search_mode in [McesSearchMode::PartialEnumeration, McesSearchMode::AllBest] {
+        for use_partition in [true, false] {
+            let result = McesBuilder::new(&triangle_then_claw, &claw_then_triangle)
+                .with_search_mode(search_mode)
+                .with_partition(use_partition)
+                .compute_unlabeled();
+            let context = format!("search_mode={search_mode:?} use_partition={use_partition}");
+
+            assert_eq!(result.matched_edges().len(), 6, "{context}");
+            let images: BTreeMap<usize, usize> = result.vertex_matches().iter().copied().collect();
+            let distinct_images: BTreeSet<usize> = images.values().copied().collect();
+            assert_eq!(distinct_images.len(), 7, "{context}");
+            for &((first_source, first_destination), second_edge) in result.matched_edges() {
+                let mut mapped_edge = [images[&first_source], images[&first_destination]];
+                mapped_edge.sort_unstable();
+                let mut expected_edge = [second_edge.0, second_edge.1];
+                expected_edge.sort_unstable();
+                assert_eq!(mapped_edge, expected_edge, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_labeled_mces_delta_y_paw_with_exchanged_bond_orders() {
+    // Triangle 0-1-2 with pendant 2-3, double bond on 0-1 or on 2-3.
+    let double_in_ring =
+        build_colored_graph(&[Color::Red; 4], vec![(0, 1, 2), (0, 2, 1), (1, 2, 1), (2, 3, 1)]);
+    let double_on_pendant =
+        build_colored_graph(&[Color::Red; 4], vec![(0, 1, 1), (0, 2, 1), (1, 2, 1), (2, 3, 2)]);
+
+    for (first, second) in
+        [(&double_in_ring, &double_on_pendant), (&double_on_pendant, &double_in_ring)]
+    {
+        for search_mode in [McesSearchMode::PartialEnumeration, McesSearchMode::AllBest] {
+            for use_partition in [true, false] {
+                let result = McesBuilder::new(first, second)
+                    .with_search_mode(search_mode)
+                    .with_partition(use_partition)
+                    .compute_labeled();
+
+                assert!(result.search_completed());
+                assert_eq!(
+                    result.matched_edges().len(),
+                    3,
+                    "search_mode={search_mode:?} use_partition={use_partition}"
+                );
+            }
+        }
+    }
 }
