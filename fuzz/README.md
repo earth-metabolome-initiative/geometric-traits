@@ -435,3 +435,21 @@ and to run the crash cases:
 ```bash
 cargo +nightly fuzz run acyclic_directed_leiden fuzz/artifacts/acyclic_directed_leiden/crash-<hash>
 ```
+
+### Constrained stress layout
+
+The constrained stress harness builds a problem of up to twelve nodes with arbitrary centres and sizes, a stress term for every pair, up to sixteen separation constraints on either axis, an optional non-overlap switch and up to three groups. It steps the layout until no node moves by more than `1e-6` or for 300 steps, and checks:
+
+- every position, every step's largest move and the stress stay finite
+- when the constraints on each axis form no cycle, every separation constraint holds after every step
+- a second run gives bit-identical positions
+
+```bash
+cargo +nightly fuzz run constrained_stress
+```
+
+and to run the crash cases:
+
+```bash
+cargo +nightly fuzz run constrained_stress fuzz/artifacts/constrained_stress/crash-<hash>
+```

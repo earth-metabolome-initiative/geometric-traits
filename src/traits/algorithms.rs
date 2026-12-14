@@ -7,6 +7,12 @@ pub mod fmme;
 #[cfg(feature = "alloc")]
 pub use fmme::{Fmme, FmmeResult, MixerConfig};
 #[cfg(feature = "alloc")]
+pub mod constrained_stress;
+#[cfg(feature = "alloc")]
+pub use constrained_stress::{
+    ConstrainedStressError, ConstrainedStressLayout, ConstrainedStressProblem, StressTerms,
+};
+#[cfg(feature = "alloc")]
 pub(crate) mod union_find;
 #[cfg(feature = "alloc")]
 pub use connected_components::ConnectedComponents;

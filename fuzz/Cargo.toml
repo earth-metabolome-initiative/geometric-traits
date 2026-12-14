@@ -290,3 +290,9 @@ name = "permutation_group"
 path = "fuzz_targets/permutation_group.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "constrained_stress"
+path = "fuzz_targets/constrained_stress.rs"
+test = false
+doc = false
