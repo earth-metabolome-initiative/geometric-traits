@@ -711,10 +711,8 @@ where
         for row in self.row_indices() {
             for column in self.sparse_row(row) {
                 let (row, column) = (row.as_(), column.as_());
-                if row != column {
-                    neighbours[row].push(column);
-                    neighbours[column].push(row);
-                }
+                neighbours[row].push(column);
+                neighbours[column].push(row);
             }
         }
         let mut hops = alloc::vec![usize::MAX; order];

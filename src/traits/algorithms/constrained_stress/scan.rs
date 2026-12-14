@@ -106,18 +106,6 @@ fn compare<F: Float>(left: F, right: F) -> Ordering {
     left.partial_cmp(&right).unwrap_or(Ordering::Equal)
 }
 
-fn insert_unique(set: &mut Vec<usize>, value: usize) {
-    if !set.contains(&value) {
-        set.push(value);
-    }
-}
-
-fn remove_value(set: &mut Vec<usize>, value: usize) {
-    if let Some(index) = set.iter().position(|&item| item == value) {
-        set.swap_remove(index);
-    }
-}
-
 /// Emits `(left, right, gap)` for every constraint that keeps neighbouring
 /// rectangles apart on the projected axis, in centre order unless `pair`
 /// implies otherwise.
@@ -174,7 +162,7 @@ pub(super) fn generate<F: Float>(
         previous.sort_unstable_by(by_centre);
         for &other in &previous {
             separate(other, rect);
-            remove_value(&mut scratch.next[other], rect);
+            scratch.next[other].retain(|&item| item != rect);
         }
         previous.clear();
         scratch.previous[rect] = previous;
@@ -182,7 +170,7 @@ pub(super) fn generate<F: Float>(
         next.sort_unstable_by(by_centre);
         for &other in &next {
             separate(rect, other);
-            remove_value(&mut scratch.previous[other], rect);
+            scratch.previous[other].retain(|&item| item != rect);
         }
         next.clear();
         scratch.next[rect] = next;
@@ -228,8 +216,8 @@ fn link_side<'a, F: Float>(
             || overlap <= F::zero()
             || overlap <= cross_overlap
         {
-            insert_unique(&mut toward[rect], other);
-            insert_unique(&mut back[other], rect);
+            toward[rect].push(other);
+            back[other].push(rect);
         }
         if rule == NeighbourRule::Second || overlap <= F::zero() {
             break;

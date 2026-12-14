@@ -344,9 +344,6 @@ impl<F: Float> Vpsc<F> {
         let mut minimum_slack = F::infinity();
         let mut chosen = None;
         for (index, &constraint) in self.inactive.iter().enumerate() {
-            if self.unsatisfiable[constraint] {
-                continue;
-            }
             let slack = self.slack(constraint);
             if slack < minimum_slack {
                 minimum_slack = slack;
@@ -388,10 +385,9 @@ impl<F: Float> Vpsc<F> {
                 }
                 continue;
             }
-            let Some(split) = self.minimum_multiplier_between(left, right) else {
-                self.unsatisfiable[constraint] = true;
-                continue;
-            };
+            let split = self
+                .minimum_multiplier_between(left, right)
+                .expect("without a directed path from right to left, the block path has a forward constraint");
             self.split(split);
             self.inactive.push(split);
             if self.slack(constraint) >= F::zero() {
