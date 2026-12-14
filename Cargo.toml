@@ -215,6 +215,10 @@ name = "diameter"
 harness = false
 
 [[bench]]
+name = "constrained_stress"
+harness = false
+
+[[bench]]
 name = "forceatlas2"
 harness = false
 

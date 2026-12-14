@@ -218,3 +218,18 @@ It is consumed by `tests/test_max_flow.rs` and `benches/max_flow.rs`. It is a on
 `minimum_spanning_tree_networkx.json.gz` is the shared NetworkX oracle for the `Kruskal`, `Prim`, and `Boruvka` traits. Each case stores an undirected weighted graph as `[u, v, weight]` triples plus the NetworkX summary (`mst_total_weight`, `mst_edge_count`, `number_of_components`, a `weights_distinct` flag, and `mst_edges`). Exact-edge comparison is used only when `weights_distinct` is true, since an MST is not unique under tied weights.
 
 Cases span tiny hand-checkable graphs, disconnected forests, and seeded `G(n, p)` graphs (`n` from 10 to 1000) with both distinct and tied weights. Consumed by `tests/test_minimum_spanning_tree.rs` and `benches/minimum_spanning_tree.rs`. A one-shot recording from NetworkX `3.3`. The generator is not part of the repository.
+
+# Constrained Stress Layout WebCola Fixtures
+
+`constrained_stress_webcola.json.gz` records WebCola `3.4.0`, the TypeScript port of `libcola`, as the oracle for the constrained stress layout. It holds three sets of cases drawn from a fixed seed:
+
+- `projection`: desired positions and separation constraints with the positions VPSC settles on
+- `overlap_removal`: rectangles with the centres after VPSC removes their overlaps on x and then on y
+- `layout`: small graphs (path, cycle, star, grid, binary tree and three random ones), each without constraints, with separation constraints along some edges, and with non-overlap, with the starting centres, the positions WebCola's projected gradient descent converges to and their stress
+
+It is consumed by `tests/it/test_constrained_stress_webcola.rs`. Regenerate with:
+
+```bash
+npm install --prefix /tmp/webcola webcola@3.4.0
+NODE_PATH=/tmp/webcola/node_modules node tests/fixtures/generate_constrained_stress_webcola.js tests/fixtures/constrained_stress_webcola.json.gz
+```

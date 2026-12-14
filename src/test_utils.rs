@@ -23,9 +23,15 @@ use crate::{
     traits::{
         DenseValuedMatrix2D, EdgesBuilder, SparseMatrix, SparseMatrix2D, SparseSquareMatrix,
         SparseValuedMatrix, SparseValuedMatrix2D, VocabularyBuilder,
-        algorithms::randomized_graphs::{
-            barabasi_albert, chung_lu, erdos_renyi_gnm, erdos_renyi_gnp, random_geometric_graph,
-            watts_strogatz,
+        algorithms::{
+            constrained_stress::{
+                Axis, ConstrainedStressLayout, ConstrainedStressProblem, GroupPadding, LayoutGroup,
+                LayoutNode, SeparationConstraint, StressTerm,
+            },
+            randomized_graphs::{
+                barabasi_albert, chung_lu, erdos_renyi_gnm, erdos_renyi_gnp,
+                random_geometric_graph, watts_strogatz,
+            },
         },
     },
 };
@@ -4481,6 +4487,141 @@ pub fn check_permutation_group_invariants(
     }
 }
 
+/// Arbitrary constrained stress problem.
+///
+/// Every node has a centre and a size, every pair of nodes has a stress
+/// term, and the separation constraints and groups are always valid input.
+#[derive(Clone, Debug)]
+pub struct FuzzConstrainedStressCase {
+    /// The problem handed to [`ConstrainedStressLayout::new`].
+    pub problem: ConstrainedStressProblem<f64>,
+}
+
+impl<'a> Arbitrary<'a> for FuzzConstrainedStressCase {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let count = usize::from(u.int_in_range(1_u8..=12)?);
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let center = [f64::from(i16::arbitrary(u)?) / 8.0, f64::from(i16::arbitrary(u)?) / 8.0];
+            let size = [f64::from(u8::arbitrary(u)?) / 4.0, f64::from(u8::arbitrary(u)?) / 4.0];
+            nodes.push(LayoutNode { center, size });
+        }
+        let mut terms = Vec::with_capacity(count * (count - 1) / 2);
+        for source in 0..count {
+            for destination in source + 1..count {
+                let distance = f64::from(u.int_in_range(1_u8..=255)?);
+                terms.push(StressTerm { source, destination, distance, weight: distance.powi(-2) });
+            }
+        }
+        let mut constraints = Vec::new();
+        if count > 1 {
+            for _ in 0..u.int_in_range(0_u8..=16)? {
+                let axis = if bool::arbitrary(u)? { Axis::Y } else { Axis::X };
+                let left = u.choose_index(count)?;
+                let right = (left + 1 + u.choose_index(count - 1)?) % count;
+                let gap = f64::from(i8::arbitrary(u)?);
+                constraints.push(SeparationConstraint { axis, left, right, gap });
+            }
+        }
+        let avoid_overlaps = bool::arbitrary(u)?;
+        let group_count = usize::from(u.int_in_range(0_u8..=3)?);
+        let mut groups: Vec<LayoutGroup<f64>> = Vec::with_capacity(group_count);
+        for _ in 0..group_count {
+            let mut side = || -> arbitrary::Result<f64> { Ok(f64::from(u8::arbitrary(u)?) / 8.0) };
+            let padding =
+                GroupPadding { x_min: side()?, x_max: side()?, y_min: side()?, y_max: side()? };
+            groups.push(LayoutGroup { members: Vec::new(), padding });
+        }
+        for node in 0..count {
+            let slot = u.choose_index(group_count + 1)?;
+            if let Some(group) = groups.get_mut(slot) {
+                group.members.push(node);
+            }
+        }
+        groups.retain(|group| !group.members.is_empty());
+        Ok(Self {
+            problem: ConstrainedStressProblem { nodes, terms, constraints, avoid_overlaps, groups },
+        })
+    }
+}
+
+/// Whether every axis's separation constraints are free of cycles, which
+/// makes them satisfiable together with the group containment constraints.
+fn separations_are_acyclic(problem: &ConstrainedStressProblem<f64>) -> bool {
+    let count = problem.nodes.len();
+    [Axis::X, Axis::Y].into_iter().all(|axis| {
+        let mut successors = alloc::vec![Vec::new(); count];
+        let mut incoming = alloc::vec![0_usize; count];
+        for constraint in problem.constraints.iter().filter(|constraint| constraint.axis == axis) {
+            successors[constraint.left].push(constraint.right);
+            incoming[constraint.right] += 1;
+        }
+        let mut ready: Vec<usize> = (0..count).filter(|&node| incoming[node] == 0).collect();
+        let mut visited = 0;
+        while let Some(node) = ready.pop() {
+            visited += 1;
+            for &next in &successors[node] {
+                incoming[next] -= 1;
+                if incoming[next] == 0 {
+                    ready.push(next);
+                }
+            }
+        }
+        visited == count
+    })
+}
+
+/// Check constrained stress layout invariants on arbitrary input.
+///
+/// Steps the layout until no node moves by more than `1e-6`, or 300 steps,
+/// and verifies:
+/// - the valid problem is accepted
+/// - every position and the stress stay finite after every step
+/// - with constraints free of cycles on each axis, every separation constraint
+///   holds after every step
+/// - a second run from the same problem gives bit-identical positions
+///
+/// # Panics
+///
+/// Panics if any invariant is violated.
+#[inline]
+pub fn check_constrained_stress_invariants(case: &FuzzConstrainedStressCase) {
+    let problem = &case.problem;
+    let satisfiable = separations_are_acyclic(problem);
+    let run = || {
+        let mut layout = ConstrainedStressLayout::new(problem.clone()).expect("valid problem");
+        let mut trace = Vec::new();
+        for _ in 0..300 {
+            let moved = layout.step();
+            assert!(moved.is_finite(), "a step moved by {moved}");
+            assert!(layout.stress().is_finite(), "stress {}", layout.stress());
+            let positions: Vec<[f64; 2]> =
+                (0..problem.nodes.len()).map(|node| layout.position(node)).collect();
+            assert!(positions.iter().flatten().copied().all(f64::is_finite), "{positions:?}");
+            if satisfiable {
+                check_separations_hold(problem, &positions);
+            }
+            trace.push(positions);
+            if moved <= 1e-6 {
+                break;
+            }
+        }
+        trace
+    };
+    assert_eq!(run(), run(), "the layout must be deterministic");
+}
+
+fn check_separations_hold(problem: &ConstrainedStressProblem<f64>, positions: &[[f64; 2]]) {
+    let scale = positions.iter().flatten().fold(1.0_f64, |largest, value| largest.max(value.abs()));
+    let tolerance = 1e-6 * scale;
+    for constraint in &problem.constraints {
+        let axis = usize::from(constraint.axis == Axis::Y);
+        let slack =
+            positions[constraint.right][axis] - positions[constraint.left][axis] - constraint.gap;
+        assert!(slack >= -tolerance, "{constraint:?} is violated by {slack} at {positions:?}");
+    }
+}
+
 #[cfg(all(test, feature = "arbitrary", feature = "std"))]
 mod tests {
     use std::{
@@ -4778,6 +4919,18 @@ mod tests {
     fn test_check_jacobi_invariants_smoke() {
         let csr = sample_valued_csr_f64();
         check_jacobi_invariants(&csr);
+    }
+
+    #[test]
+    fn test_check_constrained_stress_invariants_smoke() {
+        for seed in 0_u8..32 {
+            let bytes: Vec<u8> = (0..512_u16)
+                .map(|index| u8::try_from((u16::from(seed) * 31 + index * 17) % 256).unwrap())
+                .collect();
+            let case = FuzzConstrainedStressCase::arbitrary(&mut Unstructured::new(&bytes))
+                .expect("enough bytes");
+            check_constrained_stress_invariants(&case);
+        }
     }
 
     #[test]

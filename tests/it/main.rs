@@ -27,6 +27,8 @@ mod test_clique_ranking;
 mod test_connected_components;
 mod test_connected_components_extended;
 mod test_connectivity_and_topology_misc;
+mod test_constrained_stress;
+mod test_constrained_stress_webcola;
 mod test_coordinates;
 mod test_coverage_tarpaulin_gaps;
 mod test_crouse;
