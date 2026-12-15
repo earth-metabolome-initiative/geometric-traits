@@ -66,9 +66,10 @@ use core::cmp::Ordering;
 
 use num_traits::Float;
 
-use super::constrained_stress::LayoutNode;
-
-type Point<F> = [F; 2];
+use super::{
+    constrained_stress::LayoutNode,
+    plane::{Point, add, cross, dot, norm, scale, squared_norm, sub, unit},
+};
 
 /// A drawing whose edges are straight segments between node centres.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1236,38 +1237,6 @@ fn box_corners<F: Float>(center: Point<F>, extent: [F; 2]) -> [Point<F>; 4] {
         let y = if slot & 2 == 0 { -extent[1] } else { extent[1] };
         [center[0] + x, center[1] + y]
     })
-}
-
-fn sub<F: Float>(left: Point<F>, right: Point<F>) -> Point<F> {
-    [left[0] - right[0], left[1] - right[1]]
-}
-
-fn add<F: Float>(left: Point<F>, right: Point<F>) -> Point<F> {
-    [left[0] + right[0], left[1] + right[1]]
-}
-
-fn scale<F: Float>(point: Point<F>, factor: F) -> Point<F> {
-    [point[0] * factor, point[1] * factor]
-}
-
-fn dot<F: Float>(left: Point<F>, right: Point<F>) -> F {
-    left[0] * right[0] + left[1] * right[1]
-}
-
-fn cross<F: Float>(left: Point<F>, right: Point<F>) -> F {
-    left[0] * right[1] - left[1] * right[0]
-}
-
-fn squared_norm<F: Float>(point: Point<F>) -> F {
-    dot(point, point)
-}
-
-fn norm<F: Float>(point: Point<F>) -> F {
-    point[0].hypot(point[1])
-}
-
-fn unit<F: Float>(point: Point<F>) -> Point<F> {
-    scale(point, norm(point).recip())
 }
 
 fn point_segment_distance<F: Float>(point: Point<F>, start: Point<F>, end: Point<F>) -> F {

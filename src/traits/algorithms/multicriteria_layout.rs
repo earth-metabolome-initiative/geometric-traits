@@ -41,6 +41,7 @@ use num_traits::Float;
 
 use super::{
     constrained_stress::{Axis, LayoutNode, StressTerm},
+    plane::{cross, dot, sub},
     separation::{
         scan::{self, NeighbourRule, Pair, ScanRect, ScanScratch},
         vpsc::Vpsc,
@@ -273,7 +274,7 @@ fn endpoints<F>(term: &CrossingTerm<F>, position: impl Fn(usize) -> [F; 2]) -> [
 }
 
 fn orientation<F: Float>(a: [F; 2], b: [F; 2], c: [F; 2]) -> F {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    cross(sub(b, a), sub(c, a))
 }
 
 /// Whether the segments `ab` and `cd` cross at a point interior to both.
@@ -298,7 +299,7 @@ fn separator<F: Float>(points: &[[F; 2]; 4]) -> [F; 2] {
     for (index, from) in points.iter().enumerate() {
         for to in &points[index + 1..] {
             let normal = [from[1] - to[1], to[0] - from[0]];
-            let along = points.map(|point| normal[0] * point[0] + normal[1] * point[1]);
+            let along = points.map(|point| dot(normal, point));
             for (direction, [a, b, c, d]) in
                 [(normal, along), (normal.map(|value| -value), along.map(|value| -value))]
             {
@@ -665,7 +666,7 @@ impl<F: Float> MulticriteriaLayout<F> {
             let tangential = (F::one() - term.radius / norm).max(F::zero());
             let radial_only = F::one() - tangential;
             let gradient = [diagonal[0] * x / norm, y / norm];
-            let along = gradient[0] * term.center[0] + gradient[1] * term.center[1];
+            let along = dot(gradient, term.center);
             for axis in 0..2 {
                 self.numerators[axis][node] = self.numerators[axis][node]
                     + weight
@@ -706,7 +707,7 @@ impl<F: Float> MulticriteriaLayout<F> {
                 continue;
             }
             let direction = separator(&points);
-            let along = |point: [F; 2]| direction[0] * point[0] + direction[1] * point[1];
+            let along = |point: [F; 2]| dot(direction, point);
             let low = if along(a) <= along(b) { term.first[0] } else { term.first[1] };
             let high = if along(c) >= along(d) { term.second[0] } else { term.second[1] };
             for (node, sign) in [(low, F::one()), (high, -F::one())] {
@@ -820,12 +821,12 @@ impl<F: Float> MulticriteriaLayout<F> {
 
 #[cfg(test)]
 mod tests {
-    use super::{segments_cross, separator};
+    use super::{dot, segments_cross, separator};
 
     /// Overlap over spread of the projections of `ab` above `cd` on the unit
     /// `direction`.
     fn separation_ratio(points: &[[f64; 2]; 4], direction: [f64; 2]) -> f64 {
-        let [a, b, c, d] = points.map(|point| direction[0] * point[0] + direction[1] * point[1]);
+        let [a, b, c, d] = points.map(|point| dot(direction, point));
         let spread = a.max(b) - c.min(d);
         if spread > 0.0 { (c.max(d) - a.min(b)) / spread } else { f64::INFINITY }
     }
@@ -849,8 +850,7 @@ mod tests {
             }
             checked += 1;
             let direction = separator(&points);
-            let [a, b, c, d] =
-                points.map(|point| direction[0] * point[0] + direction[1] * point[1]);
+            let [a, b, c, d] = points.map(|point| dot(direction, point));
             let spread = a.max(b) - c.min(d);
             assert!((spread - 1.0).abs() < 1e-9, "{points:?}: spread {spread} along {direction:?}");
             let unit_direction = {
