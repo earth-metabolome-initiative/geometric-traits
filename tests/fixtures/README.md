@@ -233,3 +233,11 @@ It is consumed by `tests/it/test_constrained_stress_webcola.rs`. Regenerate with
 npm install --prefix /tmp/webcola webcola@3.4.0
 NODE_PATH=/tmp/webcola/node_modules node tests/fixtures/generate_constrained_stress_webcola.js tests/fixtures/constrained_stress_webcola.json.gz
 ```
+
+# Multicriteria Layout Fixtures
+
+`multicriteria_layout_graphlayouts.json.gz` records, for four graphs with their target radii and starting positions, the graphlayouts radial stress layout (Brandes and Pich) and the crossing count of its SPX layout (Devkota et al.), consumed by `tests/it/test_multicriteria_layout.rs`. Regenerate it from `tests/fixtures` with:
+
+```bash
+Rscript generate_multicriteria_layout_graphlayouts.R
+```

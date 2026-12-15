@@ -12,13 +12,13 @@ const NONE: usize = usize::MAX;
 
 /// A constraint `position[left] + gap <= position[right]`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Separation<F> {
-    pub(super) left: usize,
-    pub(super) right: usize,
-    pub(super) gap: F,
+pub(crate) struct Separation<F> {
+    pub(crate) left: usize,
+    pub(crate) right: usize,
+    pub(crate) gap: F,
     /// On a cycle that cannot be satisfied, optional constraints are dropped
     /// first.
-    pub(super) required: bool,
+    pub(crate) required: bool,
 }
 
 /// Variables whose relative offsets are fixed by a tree of active constraints.
@@ -45,7 +45,7 @@ impl<F: Float> Block<F> {
 
 /// Reusable VPSC problem and workspace.
 #[derive(Debug, Clone)]
-pub(super) struct Vpsc<F> {
+pub(crate) struct Vpsc<F> {
     desired: Vec<F>,
     weights: Vec<F>,
     constraints: Vec<Separation<F>>,
@@ -72,7 +72,7 @@ pub(super) struct Vpsc<F> {
 }
 
 impl<F: Float> Vpsc<F> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             desired: Vec::new(),
             weights: Vec::new(),
@@ -101,46 +101,46 @@ impl<F: Float> Vpsc<F> {
     }
 
     /// Removes every variable and constraint.
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.desired.clear();
         self.weights.clear();
         self.constraints.clear();
     }
 
     /// Adds a variable with a strictly positive weight and returns its index.
-    pub(super) fn add_variable(&mut self, desired: F, weight: F) -> usize {
+    pub(crate) fn add_variable(&mut self, desired: F, weight: F) -> usize {
         self.desired.push(desired);
         self.weights.push(weight);
         self.desired.len() - 1
     }
 
-    pub(super) fn add_constraint(&mut self, left: usize, right: usize, gap: F, required: bool) {
+    pub(crate) fn add_constraint(&mut self, left: usize, right: usize, gap: F, required: bool) {
         self.constraints.push(Separation { left, right, gap, required });
     }
 
-    pub(super) fn set_desired(&mut self, variable: usize, desired: F) {
+    pub(crate) fn set_desired(&mut self, variable: usize, desired: F) {
         self.desired[variable] = desired;
     }
 
-    pub(super) fn constraints(&self) -> &[Separation<F>] {
+    pub(crate) fn constraints(&self) -> &[Separation<F>] {
         &self.constraints
     }
 
-    pub(super) fn is_unsatisfiable(&self, constraint: usize) -> bool {
+    pub(crate) fn is_unsatisfiable(&self, constraint: usize) -> bool {
         self.unsatisfiable[constraint]
     }
 
     /// Slack below `-tolerance()` counts as a violation.
-    pub(super) fn tolerance(&self) -> F {
+    pub(crate) fn tolerance(&self) -> F {
         -self.slack_tolerance
     }
 
-    pub(super) fn position(&self, variable: usize) -> F {
+    pub(crate) fn position(&self, variable: usize) -> F {
         self.blocks[self.block_of[variable]].position + self.offsets[variable]
     }
 
     /// Projects the desired positions onto the constraints.
-    pub(super) fn solve(&mut self) {
+    pub(crate) fn solve(&mut self) {
         self.reset();
         let cap = 4 * (self.constraints.len() + self.desired.len()) + 16;
         self.merge_violated(cap);
