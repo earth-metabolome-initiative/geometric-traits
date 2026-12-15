@@ -227,6 +227,10 @@ name = "forceatlas2"
 harness = false
 
 [[bench]]
+name = "multicriteria_layout"
+harness = false
+
+[[bench]]
 name = "leicht_newman"
 harness = false
 

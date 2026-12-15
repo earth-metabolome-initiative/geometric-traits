@@ -39,15 +39,14 @@
 //! assert!(first[0] + 2.0 <= last[0] + 1e-9);
 //! ```
 
-mod scan;
-mod vpsc;
-
 use alloc::{collections::VecDeque, vec::Vec};
 
 use num_traits::{AsPrimitive, Float};
-use scan::{NeighbourRule, Pair, ScanRect, ScanScratch};
-use vpsc::Vpsc;
 
+use super::separation::{
+    scan::{self, NeighbourRule, Pair, ScanRect, ScanScratch},
+    vpsc::Vpsc,
+};
 use crate::traits::{SparseMatrix2D, SquareMatrix};
 
 /// A coordinate axis.
@@ -60,7 +59,7 @@ pub enum Axis {
 }
 
 impl Axis {
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::X => 0,
             Self::Y => 1,

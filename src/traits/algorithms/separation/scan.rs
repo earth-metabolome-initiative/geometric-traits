@@ -8,19 +8,19 @@ use num_traits::Float;
 
 /// A rectangle whose sides on the projected axis are bound to solver variables.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ScanRect<F> {
+pub(crate) struct ScanRect<F> {
     /// The low side sits at `position[low_variable] + low_offset`.
-    pub(super) low_variable: usize,
-    pub(super) low_offset: F,
+    pub(crate) low_variable: usize,
+    pub(crate) low_offset: F,
     /// The high side sits at `position[high_variable] + high_offset`.
-    pub(super) high_variable: usize,
-    pub(super) high_offset: F,
+    pub(crate) high_variable: usize,
+    pub(crate) high_offset: F,
     /// Current extent on the projected axis.
-    pub(super) low: F,
-    pub(super) high: F,
+    pub(crate) low: F,
+    pub(crate) high: F,
     /// Current extent on the other axis.
-    pub(super) open: F,
-    pub(super) close: F,
+    pub(crate) open: F,
+    pub(crate) close: F,
 }
 
 impl<F: Float> ScanRect<F> {
@@ -68,7 +68,7 @@ fn overlap<F: Float>(
 
 /// Which neighbours along the scan line receive a constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NeighbourRule {
+pub(crate) enum NeighbourRule {
     /// The first axis of a step: every neighbour cheaper to separate on this
     /// axis, up to the first one that does not overlap on it.
     First,
@@ -80,7 +80,7 @@ pub(super) enum NeighbourRule {
 /// What the caller's constraints imply for separating two rectangles on the
 /// projected axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pair {
+pub(crate) enum Pair {
     /// No implication.
     Free,
     /// The first rectangle goes before the second.
@@ -95,7 +95,7 @@ pub(super) enum Pair {
 
 /// Reusable buffers for [`generate`].
 #[derive(Debug, Clone, Default)]
-pub(super) struct ScanScratch {
+pub(crate) struct ScanScratch {
     events: Vec<(usize, bool)>,
     scanline: Vec<usize>,
     previous: Vec<Vec<usize>>,
@@ -109,7 +109,7 @@ fn compare<F: Float>(left: F, right: F) -> Ordering {
 /// Emits `(left, right, gap)` for every constraint that keeps neighbouring
 /// rectangles apart on the projected axis, in centre order unless `pair`
 /// implies otherwise.
-pub(super) fn generate<F: Float>(
+pub(crate) fn generate<F: Float>(
     rects: &[ScanRect<F>],
     rule: NeighbourRule,
     scratch: &mut ScanScratch,

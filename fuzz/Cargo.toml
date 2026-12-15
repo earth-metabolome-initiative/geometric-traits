@@ -302,3 +302,9 @@ name = "crossing_minimal_position"
 path = "fuzz_targets/crossing_minimal_position.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "multicriteria_layout"
+path = "fuzz_targets/multicriteria_layout.rs"
+test = false
+doc = false

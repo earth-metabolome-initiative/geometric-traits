@@ -143,6 +143,7 @@ mod test_modularity_ground_truth;
 mod test_monoplex_bipartite_graph;
 mod test_monoplex_monopartite_graph;
 mod test_mst_forceatlas2_pipeline;
+mod test_multicriteria_layout;
 mod test_mutability_error_conversions;
 mod test_node_ordering;
 mod test_node_typed_bipartite_graph;
