@@ -238,9 +238,10 @@ NODE_PATH=/tmp/webcola/node_modules node tests/fixtures/generate_constrained_str
 
 `multicriteria_layout_torch.json.gz` records PyTorch autograd losses and gradients of the four criteria of the multicriteria layout on 40 random cases, with the crossing test taken from `utils.are_edge_pairs_crossed` of the (SGD)² authors' code. `multicriteria_layout_graphlayouts.json.gz` records the graphlayouts radial stress layout (Brandes and Pich) of four graphs with their target radii and starting positions.
 
-Both are consumed by `tests/it/test_multicriteria_layout.rs`. Regenerate from `tests/fixtures` with:
+Both are consumed by `tests/it/test_multicriteria_layout.rs`.
+
+The PyTorch fixture is a one-shot recording. Its generator is not part of the repository, and the fixture stores `torch_version` for provenance. Regenerate the graphlayouts fixture from `tests/fixtures` with:
 
 ```bash
-python3 generate_multicriteria_layout_torch.py
 Rscript generate_multicriteria_layout_graphlayouts.R
 ```
