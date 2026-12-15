@@ -19,6 +19,8 @@ pub use multicriteria_layout::{
     MulticriteriaLayout, MulticriteriaLayoutError, MulticriteriaProblem,
 };
 #[cfg(feature = "alloc")]
+mod separation;
+#[cfg(feature = "alloc")]
 pub(crate) mod union_find;
 #[cfg(feature = "alloc")]
 pub use connected_components::ConnectedComponents;

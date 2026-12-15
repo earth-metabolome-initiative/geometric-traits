@@ -1,17 +1,11 @@
-//! Multicriteria layout by stochastic gradient descent, (SGD)².
+//! Radial stress majorization with the SPX crossing force.
 //!
-//! Minimises the sum of four criteria by stochastic gradient descent, as Ahmed,
-//! De Luca, Devkota, Kobourov and Li (2022) do. Each criterion is the mean of
-//! its terms' weighted losses:
-//!
-//! - [`StressTerm`], `weight * (|p[source] - p[destination]| - distance)^2`
-//! - [`CrossingTerm`], the separating line surrogate of (GD)² (Ahmed et al.
-//!   2020)
-//! - [`RadialTerm`], the radial constraint stress of Brandes and Pich (2011)
-//! - [`OverlapTerm`], the overlap area of two node rectangles
-//!
-//! The crossing surrogate asks for a margin of `1` on each side of its line, so
-//! it expects coordinates in units of about one ideal edge length.
+//! Each step is one Jacobi majorization sweep of `(1 - t) * stress + t *
+//! radial` after Brandes and Pich, More Flexible Radial Layout (JGAA 2011).
+//! Sweeps at the final blend also push crossing edges apart with the
+//! Stress-Plus-X force of Devkota, Ahmed, De Luca, Isaacs and Kobourov (GD
+//! 2019), and with `avoid_overlaps` every sweep ends in the VPSC projection of
+//! IPSep-CoLa (Dwyer, Koren and Marriott, TVCG 2006).
 //!
 //! # Example
 //!
@@ -30,31 +24,35 @@
 //!     ..MulticriteriaProblem::default()
 //! };
 //! let mut layout = MulticriteriaLayout::new(problem).unwrap();
-//! for _ in 0..500 {
+//! for _ in 0..10 {
 //!     layout.step();
 //! }
 //! let [x, y] = layout.position(2);
-//! assert!((x.hypot(y) - 2.0).abs() < 1e-6);
+//! assert!((x.hypot(y) - 2.0).abs() < 1e-12);
 //! ```
 
 use alloc::vec::Vec;
-use core::ops::Range;
 
 use num_traits::Float;
-use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
-use super::constrained_stress::{LayoutNode, StressTerm};
+use super::{
+    constrained_stress::{Axis, LayoutNode, StressTerm},
+    separation::{
+        scan::{self, NeighbourRule, Pair, ScanRect, ScanScratch},
+        vpsc::Vpsc,
+    },
+};
 
 /// A criterion of the layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Criterion {
-    /// [`StressTerm`]s.
+    /// Weighted stress of the [`StressTerm`]s.
     Stress,
-    /// [`CrossingTerm`]s.
-    Crossing,
-    /// [`RadialTerm`]s.
+    /// Weighted radial stress of the [`RadialTerm`]s.
     Radial,
-    /// [`OverlapTerm`]s.
+    /// Weight of the [`CrossingTerm`]s whose edges cross.
+    Crossing,
+    /// Total overlap area of the node rectangles.
     Overlap,
 }
 
@@ -70,106 +68,45 @@ pub struct RadialTerm<F> {
     pub radius: F,
     /// Horizontal semi-axis over vertical semi-axis.
     pub aspect: F,
-    /// Weight of the term.
+    /// Weight of the term, usually `radius^-2`.
     pub weight: F,
 }
 
-/// Two edges with four distinct endpoints, pushed to opposite sides of their
-/// [`SeparatingLine`] while they cross.
+/// Two edges with four distinct endpoints, pushed apart with `weight` while
+/// they cross.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrossingTerm<F> {
-    /// Endpoints of the edge on the positive side.
+    /// Endpoints of the first edge.
     pub first: [usize; 2],
-    /// Endpoints of the edge on the negative side.
+    /// Endpoints of the second edge.
     pub second: [usize; 2],
     /// Weight of the term.
     pub weight: F,
 }
 
-/// The line `normal · p + offset = 0` of a [`CrossingTerm`].
+/// Sweeps of each [`Phase`].
 ///
-/// While the edges cross, the term's loss is the sum of `max(0, 1 - side *
-/// (normal · p + offset))` over its four endpoints, with `side` `1` for the
-/// first edge and `-1` for the second. The line descends on that sum plus
-/// `|normal|^2`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct SeparatingLine<F> {
-    /// Normal of the line.
-    pub normal: [F; 2],
-    /// Offset of the line.
-    pub offset: F,
-}
-
-/// The term `weight * max(0, overlap_x) * max(0, overlap_y)`, the overlap area
-/// of two node rectangles.
+/// The defaults reproduce graphlayouts' `layout_with_centrality`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct OverlapTerm<F> {
-    /// First node.
-    pub first: usize,
-    /// Second node.
-    pub second: usize,
-    /// Weight of the term.
-    pub weight: F,
+pub struct Schedule<F> {
+    /// Relative stress decrease that ends the stress phase.
+    pub stress_tolerance: F,
+    /// Largest number of stress sweeps.
+    pub stress_sweeps: usize,
+    /// Increments of the blend from `0` to `blend`, zero to skip the ramp.
+    pub ramp_steps: usize,
+    /// Weight `t` of the radial stress in the ramp's last sweep and after it,
+    /// in `[0, 1]`.
+    pub blend: F,
 }
 
-/// Number of terms of each criterion drawn at every step.
-///
-/// A size at least the number of terms evaluates every term at every step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SampleSizes {
-    /// Stress terms per step.
-    pub stress: usize,
-    /// Crossing terms per step.
-    pub crossing: usize,
-    /// Radial terms per step.
-    pub radial: usize,
-    /// Overlap terms per step.
-    pub overlap: usize,
-}
-
-impl Default for SampleSizes {
-    fn default() -> Self {
-        Self { stress: 32, crossing: 128, radial: 32, overlap: 256 }
-    }
-}
-
-/// Step sizes of the positions and of the separating lines.
-///
-/// Positions move by gradient descent with Nesterov momentum and each gradient
-/// coordinate clamped. The learning rate is multiplied by `decay` once the
-/// smoothed loss has not fallen for `patience` steps, down to
-/// `minimum_learning_rate`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LearningSchedule<F> {
-    /// Starting learning rate of the positions.
-    pub learning_rate: F,
-    /// Momentum, in `[0, 1)`.
-    pub momentum: F,
-    /// Largest absolute gradient coordinate.
-    pub gradient_clamp: F,
-    /// Factor applied to the learning rate on a plateau, in `(0, 1]`.
-    pub decay: F,
-    /// Steps without improvement before a decay.
-    pub patience: usize,
-    /// Floor of the learning rate.
-    pub minimum_learning_rate: F,
-    /// Learning rate of the separating lines.
-    pub line_learning_rate: F,
-    /// Gradient steps on a crossing term's line each time the term is drawn.
-    pub line_steps: usize,
-}
-
-impl<F: Float> Default for LearningSchedule<F> {
+impl<F: Float> Default for Schedule<F> {
     fn default() -> Self {
         Self {
-            learning_rate: F::one(),
-            momentum: constant(0.7),
-            gradient_clamp: constant(4.0),
-            decay: constant(0.7),
-            patience: 100,
-            minimum_learning_rate: constant(1e-5),
-            line_learning_rate: constant(0.01),
-            line_steps: 30,
+            stress_tolerance: constant(1e-4),
+            stress_sweeps: 500,
+            ramp_steps: 5,
+            blend: F::one(),
         }
     }
 }
@@ -181,18 +118,14 @@ pub struct MulticriteriaProblem<F> {
     pub nodes: Vec<LayoutNode<F>>,
     /// Stress terms.
     pub stress: Vec<StressTerm<F>>,
-    /// Crossing terms.
-    pub crossings: Vec<CrossingTerm<F>>,
     /// Radial terms.
     pub radial: Vec<RadialTerm<F>>,
-    /// Overlap terms, read with the node sizes.
-    pub overlaps: Vec<OverlapTerm<F>>,
-    /// Terms drawn per criterion at every step.
-    pub sample_sizes: SampleSizes,
-    /// Step sizes.
-    pub schedule: LearningSchedule<F>,
-    /// Seed of the separating lines and of the term sampling.
-    pub seed: u64,
+    /// Crossing terms.
+    pub crossings: Vec<CrossingTerm<F>>,
+    /// Whether node rectangles are kept from overlapping.
+    pub avoid_overlaps: bool,
+    /// Sweeps of each phase.
+    pub schedule: Schedule<F>,
 }
 
 impl<F: Float> Default for MulticriteriaProblem<F> {
@@ -200,14 +133,23 @@ impl<F: Float> Default for MulticriteriaProblem<F> {
         Self {
             nodes: Vec::new(),
             stress: Vec::new(),
-            crossings: Vec::new(),
             radial: Vec::new(),
-            overlaps: Vec::new(),
-            sample_sizes: SampleSizes::default(),
-            schedule: LearningSchedule::default(),
-            seed: 0,
+            crossings: Vec::new(),
+            avoid_overlaps: false,
+            schedule: Schedule::default(),
         }
     }
+}
+
+/// Phase of a [`MulticriteriaLayout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// Stress alone, until it converges.
+    Stress,
+    /// Blend raised step by step to its final value.
+    Ramp,
+    /// Final blend with the crossing force.
+    Refinement,
 }
 
 /// Errors returned by [`MulticriteriaLayout::new`].
@@ -250,226 +192,23 @@ pub enum MulticriteriaLayoutError {
         /// Index of the term.
         term: usize,
     },
-    /// A sample size is zero.
-    #[error("The sample size of {criterion:?} terms is zero.")]
-    ZeroSampleSize {
-        /// Criterion of the sample size.
-        criterion: Criterion,
-    },
-    /// A learning schedule value is out of its range.
-    #[error("The learning schedule has a value out of its range.")]
+    /// The stress tolerance is negative or not finite, or the blend is outside
+    /// `[0, 1]`.
+    #[error("The schedule has a value out of its range.")]
     InvalidSchedule,
-}
-
-/// Loss of one criterion and its gradient.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CriterionEvaluation<F> {
-    /// Mean weighted loss of the criterion's terms, zero without terms.
-    pub loss: F,
-    /// Gradient of the loss with respect to every node centre.
-    pub gradient: Vec<[F; 2]>,
 }
 
 fn constant<F: Float>(value: f64) -> F {
     F::from(value).expect("a float type represents small constants")
 }
 
-const SMOOTHING_HALF_LIFE: f64 = 100.0;
-const PLATEAU_THRESHOLD: f64 = 1e-4;
-
-/// `1 / count`, or `1` without terms.
-fn mean_scale<F: Float>(count: usize) -> F {
-    F::from(count.max(1)).expect("a float type represents term counts").recip()
+fn count<F: Float>(value: usize) -> F {
+    F::from(value).expect("a float type represents counts")
 }
 
-/// Shuffled order of a criterion's terms, drawn in consecutive batches.
-#[derive(Debug, Clone)]
-struct Sampler {
-    order: Vec<usize>,
-    cursor: usize,
-    size: usize,
-}
-
-impl Sampler {
-    fn new(count: usize, size: usize) -> Self {
-        Self { order: (0..count).collect(), cursor: count, size }
-    }
-
-    /// Range of `order` holding the next batch, reshuffled once drained.
-    fn next(&mut self, rng: &mut SmallRng) -> Range<usize> {
-        let count = self.order.len();
-        if self.size >= count {
-            return 0..count;
-        }
-        if self.cursor == count {
-            self.order.shuffle(rng);
-            self.cursor = 0;
-        }
-        let start = self.cursor;
-        self.cursor = (start + self.size).min(count);
-        start..self.cursor
-    }
-}
-
-fn add<F: Float>(gradient: &mut [[F; 2]], node: usize, value: [F; 2]) {
-    gradient[node][0] = gradient[node][0] + value[0];
-    gradient[node][1] = gradient[node][1] + value[1];
-}
-
-/// Adds `scale` times the term's gradient and returns `scale` times its loss.
-fn stress_term<F: Float>(
-    positions: &[[F; 2]],
-    term: &StressTerm<F>,
-    scale: F,
-    gradient: &mut [[F; 2]],
-) -> F {
-    let [source, destination] = [positions[term.source], positions[term.destination]];
-    let delta = [source[0] - destination[0], source[1] - destination[1]];
-    let distance = delta[0].hypot(delta[1]);
-    let residual = distance - term.distance;
-    if distance > F::zero() {
-        let factor = scale * (term.weight + term.weight) * residual / distance;
-        add(gradient, term.source, [factor * delta[0], factor * delta[1]]);
-        add(gradient, term.destination, [-factor * delta[0], -factor * delta[1]]);
-    }
-    scale * term.weight * residual * residual
-}
-
-fn endpoints<F: Float>(term: &CrossingTerm<F>) -> [(usize, F); 4] {
-    let [a, b] = term.first;
-    let [c, d] = term.second;
-    [(a, F::one()), (b, F::one()), (c, -F::one()), (d, -F::one())]
-}
-
-/// `1 - side * (normal · point + offset)`.
-fn margin<F: Float>(line: &SeparatingLine<F>, point: [F; 2], side: F) -> F {
-    F::one() - side * (line.normal[0] * point[0] + line.normal[1] * point[1] + line.offset)
-}
-
-/// Gradient descent on the unweighted term loss over the line alone.
-fn train_line<F: Float>(
-    positions: &[[F; 2]],
-    term: &CrossingTerm<F>,
-    line: &mut SeparatingLine<F>,
-    schedule: &LearningSchedule<F>,
-) {
-    let rate = schedule.line_learning_rate;
-    for _ in 0..schedule.line_steps {
-        let mut normal = [line.normal[0] + line.normal[0], line.normal[1] + line.normal[1]];
-        let mut offset = F::zero();
-        for (node, side) in endpoints(term) {
-            let point = positions[node];
-            if margin(line, point, side) > F::zero() {
-                normal = [normal[0] - side * point[0], normal[1] - side * point[1]];
-                offset = offset - side;
-            }
-        }
-        line.normal = [line.normal[0] - rate * normal[0], line.normal[1] - rate * normal[1]];
-        line.offset = line.offset - rate * offset;
-    }
-}
-
-/// `(b - a) × (c - a)`.
-fn orientation<F: Float>(a: [F; 2], b: [F; 2], c: [F; 2]) -> F {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-
-/// Whether the term's edges cross at a point inside both.
-fn crosses<F: Float>(positions: &[[F; 2]], term: &CrossingTerm<F>) -> bool {
-    let [a, b] = term.first.map(|node| positions[node]);
-    let [c, d] = term.second.map(|node| positions[node]);
-    orientation(a, b, c) * orientation(a, b, d) < F::zero()
-        && orientation(c, d, a) * orientation(c, d, b) < F::zero()
-}
-
-/// Adds `scale` times the term's gradient and returns `scale` times its loss.
-fn crossing_term<F: Float>(
-    positions: &[[F; 2]],
-    term: &CrossingTerm<F>,
-    line: &SeparatingLine<F>,
-    scale: F,
-    gradient: &mut [[F; 2]],
-) -> F {
-    let [x, y] = line.normal;
-    let mut loss = F::zero();
-    let factor = scale * term.weight;
-    for (node, side) in endpoints(term) {
-        let hinge = margin(line, positions[node], side);
-        if hinge > F::zero() {
-            loss = loss + hinge;
-            add(gradient, node, [-factor * side * x, -factor * side * y]);
-        }
-    }
-    factor * loss
-}
-
-/// Adds `scale` times the term's gradient and returns `scale` times its loss.
-fn radial_term<F: Float>(
-    positions: &[[F; 2]],
-    term: &RadialTerm<F>,
-    scale: F,
-    gradient: &mut [[F; 2]],
-) -> F {
-    let point = positions[term.node];
-    let horizontal = (point[0] - term.center[0]) / term.aspect;
-    let vertical = point[1] - term.center[1];
-    let distance = horizontal.hypot(vertical);
-    let residual = distance - term.radius;
-    if distance > F::zero() {
-        let factor = scale * (term.weight + term.weight) * residual / distance;
-        add(gradient, term.node, [factor * horizontal / term.aspect, factor * vertical]);
-    }
-    scale * term.weight * residual * residual
-}
-
-/// Adds `scale` times the term's gradient and returns `scale` times its loss.
-fn overlap_term<F: Float>(
-    positions: &[[F; 2]],
-    sizes: &[[F; 2]],
-    term: &OverlapTerm<F>,
-    scale: F,
-    gradient: &mut [[F; 2]],
-) -> F {
-    let two = F::one() + F::one();
-    let [first, second] = [positions[term.first], positions[term.second]];
-    let mut overlap = [F::zero(); 2];
-    let mut direction = [F::zero(); 2];
-    for axis in 0..2 {
-        let delta = first[axis] - second[axis];
-        overlap[axis] = (sizes[term.first][axis] + sizes[term.second][axis]) / two - delta.abs();
-        if overlap[axis] <= F::zero() {
-            return F::zero();
-        }
-        direction[axis] = if delta < F::zero() { -F::one() } else { F::one() };
-    }
-    let factor = scale * term.weight;
-    let push = [-factor * direction[0] * overlap[1], -factor * direction[1] * overlap[0]];
-    add(gradient, term.first, push);
-    add(gradient, term.second, [-push[0], -push[1]]);
-    factor * overlap[0] * overlap[1]
-}
-
-/// Stepwise multicriteria layout by stochastic gradient descent.
-#[derive(Debug, Clone)]
-pub struct MulticriteriaLayout<F> {
-    positions: Vec<[F; 2]>,
-    sizes: Vec<[F; 2]>,
-    stress: Vec<StressTerm<F>>,
-    crossings: Vec<CrossingTerm<F>>,
-    lines: Vec<SeparatingLine<F>>,
-    radial: Vec<RadialTerm<F>>,
-    overlaps: Vec<OverlapTerm<F>>,
-    samplers: [Sampler; 4],
-    schedule: LearningSchedule<F>,
-    learning_rate: F,
-    velocity: Vec<[F; 2]>,
-    gradient: Vec<[F; 2]>,
-    smoothing: F,
-    smoothed_sum: F,
-    smoothed_weight: F,
-    best: F,
-    stale_steps: usize,
-    rng: SmallRng,
+/// Distances at or below this count as coincident points, as in graphlayouts.
+fn coincident<F: Float>() -> F {
+    constant(1e-10)
 }
 
 fn validate<F: Float>(problem: &MulticriteriaProblem<F>) -> Result<(), MulticriteriaLayoutError> {
@@ -500,11 +239,6 @@ fn validate<F: Float>(problem: &MulticriteriaProblem<F>) -> Result<(), Multicrit
         let valid = non_negative(term.distance) && non_negative(term.weight);
         check(Criterion::Stress, index, &[term.source, term.destination], valid)?;
     }
-    for (index, term) in problem.crossings.iter().enumerate() {
-        let [a, b] = term.first;
-        let [c, d] = term.second;
-        check(Criterion::Crossing, index, &[a, b, c, d], non_negative(term.weight))?;
-    }
     for (index, term) in problem.radial.iter().enumerate() {
         let valid = term.center.iter().all(|value| value.is_finite())
             && non_negative(term.radius)
@@ -513,252 +247,558 @@ fn validate<F: Float>(problem: &MulticriteriaProblem<F>) -> Result<(), Multicrit
             && non_negative(term.weight);
         check(Criterion::Radial, index, &[term.node], valid)?;
     }
-    for (index, term) in problem.overlaps.iter().enumerate() {
-        check(Criterion::Overlap, index, &[term.first, term.second], non_negative(term.weight))?;
-    }
-    let sizes = problem.sample_sizes;
-    for (criterion, size) in [
-        (Criterion::Stress, sizes.stress),
-        (Criterion::Crossing, sizes.crossing),
-        (Criterion::Radial, sizes.radial),
-        (Criterion::Overlap, sizes.overlap),
-    ] {
-        if size == 0 {
-            return Err(Error::ZeroSampleSize { criterion });
-        }
+    for (index, term) in problem.crossings.iter().enumerate() {
+        let [a, b] = term.first;
+        let [c, d] = term.second;
+        check(Criterion::Crossing, index, &[a, b, c, d], non_negative(term.weight))?;
     }
     let schedule = &problem.schedule;
-    let positive = |value: F| value.is_finite() && value > F::zero();
-    if !(positive(schedule.learning_rate)
-        && non_negative(schedule.momentum)
-        && schedule.momentum < F::one()
-        && schedule.gradient_clamp > F::zero()
-        && positive(schedule.decay)
-        && schedule.decay <= F::one()
-        && non_negative(schedule.minimum_learning_rate)
-        && positive(schedule.line_learning_rate))
+    if !(non_negative(schedule.stress_tolerance)
+        && schedule.blend >= F::zero()
+        && schedule.blend <= F::one())
     {
         return Err(Error::InvalidSchedule);
     }
     Ok(())
 }
 
+fn endpoints<F>(term: &CrossingTerm<F>, position: impl Fn(usize) -> [F; 2]) -> [[F; 2]; 4] {
+    let [a, b] = term.first;
+    let [c, d] = term.second;
+    [position(a), position(b), position(c), position(d)]
+}
+
+fn orientation<F: Float>(a: [F; 2], b: [F; 2], c: [F; 2]) -> F {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Whether the segments `ab` and `cd` cross at a point interior to both.
+fn segments_cross<F: Float>(a: [F; 2], b: [F; 2], c: [F; 2], d: [F; 2]) -> bool {
+    // Non-short-circuit operators keep the test free of branches.
+    let opposite = |first: F, second: F| {
+        (first > F::zero()) & (second < F::zero()) | (first < F::zero()) & (second > F::zero())
+    };
+    opposite(orientation(a, b, c), orientation(a, b, d))
+        & opposite(orientation(c, d, a), orientation(c, d, b))
+}
+
+/// The SPX separating direction of crossing segments `ab` and `cd`, scaled by
+/// the inverse spread.
+///
+/// It minimises the overlap over the spread of the projections of `ab` above
+/// `cd`, which is monotone between the directions where two projections tie,
+/// so the optimum is one of the twelve directions perpendicular to a
+/// difference of endpoints. The ratio ignores the length of the direction.
+fn separator<F: Float>(points: &[[F; 2]; 4]) -> [F; 2] {
+    let mut best: Option<(F, F, [F; 2])> = None;
+    for (index, from) in points.iter().enumerate() {
+        for to in &points[index + 1..] {
+            let normal = [from[1] - to[1], to[0] - from[0]];
+            let along = points.map(|point| normal[0] * point[0] + normal[1] * point[1]);
+            for (direction, [a, b, c, d]) in
+                [(normal, along), (normal.map(|value| -value), along.map(|value| -value))]
+            {
+                let spread = a.max(b) - c.min(d);
+                let overlap = c.max(d) - a.min(b);
+                let better = best.is_none_or(|(best_overlap, best_spread, _)| {
+                    overlap * best_spread < best_overlap * spread
+                });
+                if spread > F::zero() && better {
+                    best = Some((overlap, spread, direction));
+                }
+            }
+        }
+    }
+    best.map_or([F::one(), F::zero()], |(_, spread, direction)| {
+        direction.map(|value| value / spread)
+    })
+}
+
+/// Reusable VPSC problem of the overlap projection.
+#[derive(Debug, Clone)]
+struct Projection<F> {
+    vpsc: Vpsc<F>,
+    scan: ScanScratch,
+    rects: Vec<ScanRect<F>>,
+}
+
+impl<F: Float> Projection<F> {
+    /// Moves the nodes to the nearest non-overlapping positions, x then y, by
+    /// `weights[axis]` or uniformly.
+    fn project(
+        &mut self,
+        coordinates: &mut [Vec<F>; 2],
+        sizes: &[Vec<F>; 2],
+        weights: Option<&[Vec<F>; 2]>,
+    ) {
+        let half = |value: F| value / (F::one() + F::one());
+        for (axis, rule) in [(0, NeighbourRule::First), (1, NeighbourRule::Second)] {
+            let cross = 1 - axis;
+            let Self { vpsc, scan, rects } = self;
+            vpsc.clear();
+            for (node, &position) in coordinates[axis].iter().enumerate() {
+                let weight =
+                    weights.map_or(F::one(), |weights| weights[axis][node]).max(F::epsilon());
+                vpsc.add_variable(position, weight);
+            }
+            rects.clear();
+            rects.extend((0..coordinates[axis].len()).map(|node| {
+                let radius = half(sizes[axis][node]);
+                let cross_radius = half(sizes[cross][node]);
+                ScanRect {
+                    low_variable: node,
+                    low_offset: -radius,
+                    high_variable: node,
+                    high_offset: radius,
+                    low: coordinates[axis][node] - radius,
+                    high: coordinates[axis][node] + radius,
+                    open: coordinates[cross][node] - cross_radius,
+                    close: coordinates[cross][node] + cross_radius,
+                }
+            }));
+            scan::generate(
+                rects,
+                rule,
+                scan,
+                |_, _| Pair::Free,
+                |left, right, gap| {
+                    vpsc.add_constraint(left, right, gap, false);
+                },
+            );
+            vpsc.solve();
+            for (node, position) in coordinates[axis].iter_mut().enumerate() {
+                *position = vpsc.position(node);
+            }
+        }
+    }
+}
+
+/// Stepwise radial stress majorization with crossing and overlap removal.
+#[derive(Debug, Clone)]
+pub struct MulticriteriaLayout<F> {
+    coordinates: [Vec<F>; 2],
+    sizes: [Vec<F>; 2],
+    stress: Vec<StressTerm<F>>,
+    radial: Vec<RadialTerm<F>>,
+    crossings: Vec<CrossingTerm<F>>,
+    avoid_overlaps: bool,
+    schedule: Schedule<F>,
+    phase: Phase,
+    /// Sweeps done in the current phase.
+    sweeps: usize,
+    /// Stress before the previous stress sweep, negative before the first.
+    previous_stress: F,
+    /// Positions with the fewest weighted crossings, then the lowest
+    /// objective, seen in the refinement, and that score.
+    best: Option<([Vec<F>; 2], F, F)>,
+    stress_weights: Vec<F>,
+    numerators: [Vec<F>; 2],
+    denominators: [Vec<F>; 2],
+    pushes: Vec<usize>,
+    force: [Vec<F>; 2],
+    /// Positions as `[x, y]` for the crossing tests.
+    points: Vec<[F; 2]>,
+    projection: Projection<F>,
+}
+
 impl<F: Float> MulticriteriaLayout<F> {
-    /// Validates the problem and builds a layout at its starting centres, with
-    /// every separating line drawn uniformly from `[-0.5, 0.5)^3`.
+    /// Validates the problem and builds a layout at its starting centres,
+    /// projected off overlaps with `avoid_overlaps`.
     ///
     /// # Errors
     ///
     /// Returns a [`MulticriteriaLayoutError`] naming the first invalid node,
-    /// term, sample size or schedule.
+    /// term or schedule value.
     pub fn new(problem: MulticriteriaProblem<F>) -> Result<Self, MulticriteriaLayoutError> {
         validate(&problem)?;
-        let MulticriteriaProblem {
-            nodes,
-            stress,
-            crossings,
-            radial,
-            overlaps,
-            sample_sizes,
-            schedule,
-            seed,
-        } = problem;
-        let mut rng = SmallRng::seed_from_u64(seed);
-        let mut uniform = || constant::<F>(rng.random_range(-0.5..0.5));
-        let lines = crossings
-            .iter()
-            .map(|_| SeparatingLine { normal: [uniform(), uniform()], offset: uniform() })
-            .collect();
-        let samplers = [
-            Sampler::new(stress.len(), sample_sizes.stress),
-            Sampler::new(crossings.len(), sample_sizes.crossing),
-            Sampler::new(radial.len(), sample_sizes.radial),
-            Sampler::new(overlaps.len(), sample_sizes.overlap),
-        ];
+        let MulticriteriaProblem { nodes, stress, radial, crossings, avoid_overlaps, schedule } =
+            problem;
         let count = nodes.len();
-        Ok(Self {
-            positions: nodes.iter().map(|node| node.center).collect(),
-            sizes: nodes.iter().map(|node| node.size).collect(),
+        let center = |axis: usize| nodes.iter().map(|node| node.center[axis]).collect();
+        let size = |axis: usize| nodes.iter().map(|node| node.size[axis]).collect();
+        let mut stress_weights = alloc::vec![F::zero(); count];
+        for term in &stress {
+            stress_weights[term.source] = stress_weights[term.source] + term.weight;
+            stress_weights[term.destination] = stress_weights[term.destination] + term.weight;
+        }
+        let phase = if schedule.stress_sweeps > 0 {
+            Phase::Stress
+        } else if schedule.ramp_steps > 0 {
+            Phase::Ramp
+        } else {
+            Phase::Refinement
+        };
+        let zeros = || alloc::vec![F::zero(); count];
+        let mut layout = Self {
+            coordinates: [center(0), center(1)],
+            sizes: [size(0), size(1)],
             stress,
-            crossings,
-            lines,
             radial,
-            overlaps,
-            samplers,
-            learning_rate: schedule.learning_rate,
+            crossings,
+            avoid_overlaps,
             schedule,
-            velocity: alloc::vec![[F::zero(); 2]; count],
-            gradient: alloc::vec![[F::zero(); 2]; count],
-            smoothing: constant::<F>(0.5).powf(constant::<F>(SMOOTHING_HALF_LIFE).recip()),
-            smoothed_sum: F::zero(),
-            smoothed_weight: F::zero(),
-            best: F::infinity(),
-            stale_steps: 0,
-            rng,
+            phase,
+            sweeps: 0,
+            previous_stress: -F::one(),
+            best: None,
+            stress_weights,
+            numerators: [zeros(), zeros()],
+            denominators: [zeros(), zeros()],
+            pushes: alloc::vec![0; count],
+            force: [zeros(), zeros()],
+            points: Vec::with_capacity(count),
+            projection: Projection {
+                vpsc: Vpsc::new(),
+                scan: ScanScratch::default(),
+                rects: Vec::new(),
+            },
+        };
+        if avoid_overlaps {
+            layout.projection.project(&mut layout.coordinates, &layout.sizes, None);
+        }
+        Ok(layout)
+    }
+
+    /// Returns the number of nodes.
+    #[must_use]
+    pub fn number_of_nodes(&self) -> usize {
+        self.coordinates[0].len()
+    }
+
+    /// Returns the centre of `node` as `[x, y]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` is out of range.
+    #[must_use]
+    pub fn position(&self, node: usize) -> [F; 2] {
+        [self.coordinates[0][node], self.coordinates[1][node]]
+    }
+
+    /// Returns the coordinate of every node on `axis`.
+    #[must_use]
+    pub fn coordinates(&self, axis: Axis) -> &[F] {
+        &self.coordinates[axis.index()]
+    }
+
+    /// Returns the current phase.
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Weight `t` of the radial stress in the next sweep.
+    fn blend(&self) -> F {
+        match self.phase {
+            Phase::Stress => F::zero(),
+            Phase::Ramp => {
+                self.schedule.blend * count(self.sweeps) / count(self.schedule.ramp_steps)
+            }
+            Phase::Refinement => self.schedule.blend,
+        }
+    }
+
+    /// Returns the value of `criterion` at the current positions.
+    #[must_use]
+    pub fn evaluate(&self, criterion: Criterion) -> F {
+        match criterion {
+            Criterion::Stress => self.stress_value(),
+            Criterion::Radial => self.radial_value(),
+            Criterion::Crossing => self.crossing_value(),
+            Criterion::Overlap => self.overlap_value(),
+        }
+    }
+
+    fn stress_value(&self) -> F {
+        let [xs, ys] = &self.coordinates;
+        self.stress.iter().fold(F::zero(), |sum, term| {
+            let (source, destination) = (term.source, term.destination);
+            let residual =
+                (xs[source] - xs[destination]).hypot(ys[source] - ys[destination]) - term.distance;
+            sum + term.weight * residual * residual
         })
     }
 
-    /// Number of nodes.
-    #[must_use]
-    pub fn number_of_nodes(&self) -> usize {
-        self.positions.len()
+    fn radial_value(&self) -> F {
+        let [xs, ys] = &self.coordinates;
+        self.radial.iter().fold(F::zero(), |sum, term| {
+            let x = (xs[term.node] - term.center[0]) / term.aspect;
+            let residual = x.hypot(ys[term.node] - term.center[1]) - term.radius;
+            sum + term.weight * residual * residual
+        })
     }
 
-    /// Centre of `node` as `[x, y]`.
-    ///
-    /// # Panics
-    ///
-    /// If `node` is out of range.
-    #[must_use]
-    pub fn position(&self, node: usize) -> [F; 2] {
-        self.positions[node]
+    fn crossing_value(&self) -> F {
+        self.crossings.iter().fold(F::zero(), |sum, term| {
+            let [a, b, c, d] = endpoints(term, |node| self.position(node));
+            if segments_cross(a, b, c, d) { sum + term.weight } else { sum }
+        })
     }
 
-    /// Centres of every node.
-    #[must_use]
-    pub fn positions(&self) -> &[[F; 2]] {
-        &self.positions
-    }
-
-    /// Separating line of crossing term `term`.
-    ///
-    /// # Panics
-    ///
-    /// If `term` is out of range.
-    #[must_use]
-    pub fn line(&self, term: usize) -> SeparatingLine<F> {
-        self.lines[term]
-    }
-
-    /// Replaces the separating line of crossing term `term`.
-    ///
-    /// # Panics
-    ///
-    /// If `term` is out of range.
-    pub fn set_line(&mut self, term: usize, line: SeparatingLine<F>) {
-        self.lines[term] = line;
-    }
-
-    /// Current learning rate of the positions.
-    #[must_use]
-    pub fn learning_rate(&self) -> F {
-        self.learning_rate
-    }
-
-    /// Loss and gradient of `criterion` over all its terms at the current
-    /// positions and separating lines.
-    #[must_use]
-    pub fn evaluate(&self, criterion: Criterion) -> CriterionEvaluation<F> {
-        let positions = &self.positions;
-        let mut gradient = alloc::vec![[F::zero(); 2]; positions.len()];
-        let loss = match criterion {
-            Criterion::Stress => {
-                let scale = mean_scale(self.stress.len());
-                self.stress.iter().fold(F::zero(), |sum, term| {
-                    sum + stress_term(positions, term, scale, &mut gradient)
-                })
+    fn overlap_value(&self) -> F {
+        let [xs, ys] = &self.coordinates;
+        let [widths, heights] = &self.sizes;
+        let half = |value: F| value / (F::one() + F::one());
+        let mut total = F::zero();
+        for first in 0..xs.len() {
+            for second in first + 1..xs.len() {
+                let overlap = |centers: &[F], sizes: &[F]| {
+                    (half(sizes[first] + sizes[second]) - (centers[first] - centers[second]).abs())
+                        .max(F::zero())
+                };
+                total = total + overlap(xs, widths) * overlap(ys, heights);
             }
-            Criterion::Crossing => {
-                let scale = mean_scale(self.crossings.len());
-                self.crossings
-                    .iter()
-                    .zip(&self.lines)
-                    .filter(|(term, _)| crosses(positions, term))
-                    .fold(F::zero(), |sum, (term, line)| {
-                        sum + crossing_term(positions, term, line, scale, &mut gradient)
-                    })
-            }
-            Criterion::Radial => {
-                let scale = mean_scale(self.radial.len());
-                self.radial.iter().fold(F::zero(), |sum, term| {
-                    sum + radial_term(positions, term, scale, &mut gradient)
-                })
-            }
-            Criterion::Overlap => {
-                let scale = mean_scale(self.overlaps.len());
-                self.overlaps.iter().fold(F::zero(), |sum, term| {
-                    sum + overlap_term(positions, &self.sizes, term, scale, &mut gradient)
-                })
-            }
-        };
-        CriterionEvaluation { loss, gradient }
-    }
-
-    /// Draws a batch of every criterion's terms, trains the drawn crossing
-    /// terms' lines, moves the positions one step down the batch gradient and
-    /// returns the batch loss before the move.
-    pub fn step(&mut self) -> F {
-        self.gradient.fill([F::zero(); 2]);
-        let mut loss = F::zero();
-
-        let batch = self.samplers[0].next(&mut self.rng);
-        let scale = mean_scale(batch.len());
-        for &term in &self.samplers[0].order[batch] {
-            loss =
-                loss + stress_term(&self.positions, &self.stress[term], scale, &mut self.gradient);
         }
+        total
+    }
 
-        let batch = self.samplers[1].next(&mut self.rng);
-        let scale = mean_scale(batch.len());
-        for &term in &self.samplers[1].order[batch] {
-            let crossing = &self.crossings[term];
-            if !crosses(&self.positions, crossing) {
+    /// Objective of the refinement at the current positions.
+    fn refinement_objective(&self) -> F {
+        let blend = self.schedule.blend;
+        (F::one() - blend) * self.stress_value() + blend * self.radial_value()
+    }
+
+    /// Records the current positions as the best when their weighted
+    /// crossings, then objective, are lower.
+    fn record(&mut self, crossings: F, objective: F) {
+        let better = self.best.as_ref().is_none_or(|&(_, best_crossings, best_objective)| {
+            crossings < best_crossings
+                || (crossings == best_crossings && objective < best_objective)
+        });
+        if better {
+            match &mut self.best {
+                Some((positions, best_crossings, best_objective)) => {
+                    for (best, current) in positions.iter_mut().zip(&self.coordinates) {
+                        best.copy_from_slice(current);
+                    }
+                    *best_crossings = crossings;
+                    *best_objective = objective;
+                }
+                None => self.best = Some((self.coordinates.clone(), crossings, objective)),
+            }
+        }
+    }
+
+    /// Moves every node to the best positions seen in the refinement, the
+    /// current ones included.
+    ///
+    /// Positions with fewer weighted crossings are better, and among those the
+    /// ones with the lower blended objective.
+    pub fn restore_best(&mut self) {
+        if self.phase != Phase::Refinement {
+            return;
+        }
+        let (crossings, objective) = (self.crossing_value(), self.refinement_objective());
+        self.record(crossings, objective);
+        if let Some((positions, _, _)) = &self.best {
+            for (current, best) in self.coordinates.iter_mut().zip(positions) {
+                current.copy_from_slice(best);
+            }
+        }
+    }
+
+    /// Adds the stress majorant of every term to the numerators and returns
+    /// the stress.
+    fn accumulate_stress(&mut self) -> F {
+        let [xs, ys] = &self.coordinates;
+        let [numerator_x, numerator_y] = &mut self.numerators;
+        numerator_x.fill(F::zero());
+        numerator_y.fill(F::zero());
+        let mut stress = F::zero();
+        for term in &self.stress {
+            let (source, destination) = (term.source, term.destination);
+            let dx = xs[source] - xs[destination];
+            let dy = ys[source] - ys[destination];
+            let distance = (dx * dx + dy * dy).sqrt();
+            let pull = if distance > coincident() {
+                term.weight * term.distance / distance
+            } else {
+                F::zero()
+            };
+            numerator_x[source] = numerator_x[source] + term.weight * xs[destination] + pull * dx;
+            numerator_y[source] = numerator_y[source] + term.weight * ys[destination] + pull * dy;
+            numerator_x[destination] =
+                numerator_x[destination] + term.weight * xs[source] - pull * dx;
+            numerator_y[destination] =
+                numerator_y[destination] + term.weight * ys[source] - pull * dy;
+            let residual = distance - term.distance;
+            stress = stress + term.weight * residual * residual;
+        }
+        stress
+    }
+
+    /// Adds `blend` times the radial majorant of every term and returns the
+    /// radial stress.
+    fn accumulate_radial(&mut self, blend: F) -> F {
+        let [xs, ys] = &self.coordinates;
+        let mut radial = F::zero();
+        for term in &self.radial {
+            let node = term.node;
+            let squeeze = term.aspect.recip();
+            let squeeze = squeeze * squeeze;
+            let (x, y) = (xs[node] - term.center[0], ys[node] - term.center[1]);
+            let norm = (squeeze * x * x + y * y).sqrt();
+            let residual = norm - term.radius;
+            radial = radial + term.weight * residual * residual;
+            let scale = if norm > coincident() { term.radius / norm } else { F::zero() };
+            let weight = blend * term.weight;
+            for (axis, (factor, offset)) in [(squeeze, x), (F::one(), y)].into_iter().enumerate() {
+                self.numerators[axis][node] = self.numerators[axis][node]
+                    + weight * factor * (term.center[axis] + scale * offset);
+                self.denominators[axis][node] = self.denominators[axis][node] + weight * factor;
+            }
+        }
+        radial
+    }
+
+    /// Subtracts the SPX force of every crossing term from the numerators and
+    /// returns the weighted crossings.
+    fn accumulate_crossings(&mut self) -> F {
+        let [force_x, force_y] = &mut self.force;
+        force_x.fill(F::zero());
+        force_y.fill(F::zero());
+        self.pushes.fill(0);
+        let [xs, ys] = &self.coordinates;
+        self.points.clear();
+        self.points.extend(xs.iter().zip(ys).map(|(&x, &y)| [x, y]));
+        let mut crossings = F::zero();
+        for term in &self.crossings {
+            let points = endpoints(term, |node| self.points[node]);
+            let [a, b, c, d] = points;
+            if !segments_cross(a, b, c, d) {
                 continue;
             }
-            let line = &mut self.lines[term];
-            train_line(&self.positions, crossing, line, &self.schedule);
-            loss = loss + crossing_term(&self.positions, crossing, line, scale, &mut self.gradient);
-        }
-
-        let batch = self.samplers[2].next(&mut self.rng);
-        let scale = mean_scale(batch.len());
-        for &term in &self.samplers[2].order[batch] {
-            loss =
-                loss + radial_term(&self.positions, &self.radial[term], scale, &mut self.gradient);
-        }
-
-        let batch = self.samplers[3].next(&mut self.rng);
-        let scale = mean_scale(batch.len());
-        for &term in &self.samplers[3].order[batch] {
-            loss = loss
-                + overlap_term(
-                    &self.positions,
-                    &self.sizes,
-                    &self.overlaps[term],
-                    scale,
-                    &mut self.gradient,
-                );
-        }
-
-        let LearningSchedule { momentum, gradient_clamp, .. } = self.schedule;
-        for ((position, velocity), gradient) in
-            self.positions.iter_mut().zip(&mut self.velocity).zip(&self.gradient)
-        {
-            for axis in 0..2 {
-                let clamped = gradient[axis].max(-gradient_clamp).min(gradient_clamp);
-                velocity[axis] = momentum * velocity[axis] + clamped;
-                position[axis] =
-                    position[axis] - self.learning_rate * (clamped + momentum * velocity[axis]);
+            crossings = crossings + term.weight;
+            if term.weight == F::zero() {
+                continue;
+            }
+            let direction = separator(&points);
+            let along = |point: [F; 2]| direction[0] * point[0] + direction[1] * point[1];
+            let low = if along(a) <= along(b) { term.first[0] } else { term.first[1] };
+            let high = if along(c) >= along(d) { term.second[0] } else { term.second[1] };
+            for (node, sign) in [(low, F::one()), (high, -F::one())] {
+                force_x[node] = force_x[node] + sign * term.weight * direction[0];
+                force_y[node] = force_y[node] + sign * term.weight * direction[1];
+                self.pushes[node] += 1;
             }
         }
-        self.update_learning_rate(loss);
-        loss
+        let half = constant::<F>(0.5);
+        for (node, &pushes) in self.pushes.iter().enumerate() {
+            if pushes > 0 {
+                let scale = half / count(pushes);
+                self.numerators[0][node] = self.numerators[0][node] + scale * force_x[node];
+                self.numerators[1][node] = self.numerators[1][node] + scale * force_y[node];
+            }
+        }
+        crossings
     }
 
-    /// Decays the learning rate once the smoothed loss stops falling.
-    fn update_learning_rate(&mut self, loss: F) {
-        self.smoothed_sum = self.smoothed_sum * self.smoothing + loss;
-        self.smoothed_weight = self.smoothed_weight * self.smoothing + F::one();
-        let smoothed = self.smoothed_sum / self.smoothed_weight;
-        if smoothed < self.best * (F::one() - constant(PLATEAU_THRESHOLD)) {
-            self.best = smoothed;
-            self.stale_steps = 0;
-        } else {
-            self.stale_steps += 1;
-            if self.stale_steps > self.schedule.patience {
-                self.learning_rate = (self.learning_rate * self.schedule.decay)
-                    .max(self.schedule.minimum_learning_rate);
-                self.stale_steps = 0;
+    /// Performs one sweep and returns the objective of the positions before it.
+    ///
+    /// The objective is `(1 - t) * stress + t * radial` at the sweep's blend
+    /// `t`.
+    pub fn step(&mut self) -> F {
+        let blend = self.blend();
+        let keep = F::one() - blend;
+        let stress = self.accumulate_stress();
+        for axis in 0..2 {
+            for (node, numerator) in self.numerators[axis].iter_mut().enumerate() {
+                *numerator = keep * *numerator;
+                self.denominators[axis][node] = keep * self.stress_weights[node];
+            }
+        }
+        let radial = self.accumulate_radial(blend);
+        let objective = keep * stress + blend * radial;
+        if self.phase == Phase::Refinement {
+            let crossings = self.accumulate_crossings();
+            self.record(crossings, objective);
+        }
+        for axis in 0..2 {
+            for (node, coordinate) in self.coordinates[axis].iter_mut().enumerate() {
+                let denominator = self.denominators[axis][node];
+                if denominator > F::zero() {
+                    *coordinate = self.numerators[axis][node] / denominator;
+                }
+            }
+        }
+        if self.avoid_overlaps {
+            self.projection.project(&mut self.coordinates, &self.sizes, Some(&self.denominators));
+        }
+        self.advance(stress);
+        objective
+    }
+
+    /// Moves to the next phase once the current one is over.
+    fn advance(&mut self, stress: F) {
+        self.sweeps += 1;
+        match self.phase {
+            Phase::Stress => {
+                let previous = self.previous_stress;
+                let converged = previous >= F::zero()
+                    && (previous <= F::zero()
+                        || (previous - stress) / previous <= self.schedule.stress_tolerance);
+                self.previous_stress = stress;
+                if converged || self.sweeps == self.schedule.stress_sweeps {
+                    self.phase =
+                        if self.schedule.ramp_steps > 0 { Phase::Ramp } else { Phase::Refinement };
+                    self.sweeps = 0;
+                }
+            }
+            Phase::Ramp => {
+                if self.sweeps > self.schedule.ramp_steps {
+                    self.phase = Phase::Refinement;
+                    self.sweeps = 0;
+                }
+            }
+            Phase::Refinement => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{segments_cross, separator};
+
+    /// Overlap over spread of the projections of `ab` above `cd` on the unit
+    /// `direction`.
+    fn separation_ratio(points: &[[f64; 2]; 4], direction: [f64; 2]) -> f64 {
+        let [a, b, c, d] = points.map(|point| direction[0] * point[0] + direction[1] * point[1]);
+        let spread = a.max(b) - c.min(d);
+        if spread > 0.0 { (c.max(d) - a.min(b)) / spread } else { f64::INFINITY }
+    }
+
+    /// No sampled direction separates crossing segments with a lower ratio
+    /// than the exact separator.
+    #[test]
+    fn test_exact_separator_beats_every_sampled_direction() {
+        let mut state = 5_u64;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            f64::from(u32::try_from(state >> 32).unwrap()) / f64::from(u32::MAX) * 2.0 - 1.0
+        };
+        let mut checked = 0;
+        while checked < 2000 {
+            let points = [[unit(), unit()], [unit(), unit()], [unit(), unit()], [unit(), unit()]];
+            if !segments_cross(points[0], points[1], points[2], points[3]) {
+                continue;
+            }
+            checked += 1;
+            let direction = separator(&points);
+            let [a, b, c, d] =
+                points.map(|point| direction[0] * point[0] + direction[1] * point[1]);
+            let spread = a.max(b) - c.min(d);
+            assert!((spread - 1.0).abs() < 1e-9, "{points:?}: spread {spread} along {direction:?}");
+            let unit_direction = {
+                let length = direction[0].hypot(direction[1]);
+                [direction[0] / length, direction[1] / length]
+            };
+            let exact = separation_ratio(&points, unit_direction);
+            for step in 0..1024 {
+                let angle = core::f64::consts::TAU * f64::from(step) / 1024.0;
+                let sampled = separation_ratio(&points, [angle.cos(), angle.sin()]);
+                assert!(exact <= sampled + 1e-12, "{points:?}: {exact} > {sampled} at {angle}");
             }
         }
     }

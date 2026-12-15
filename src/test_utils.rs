@@ -29,8 +29,8 @@ use crate::{
                 LayoutNode, SeparationConstraint, StressTerm,
             },
             multicriteria_layout::{
-                Criterion, CrossingTerm, MulticriteriaLayout, MulticriteriaProblem, OverlapTerm,
-                RadialTerm, SampleSizes,
+                Criterion, CrossingTerm, MulticriteriaLayout, MulticriteriaProblem, RadialTerm,
+                Schedule,
             },
             randomized_graphs::{
                 barabasi_albert, chung_lu, erdos_renyi_gnm, erdos_renyi_gnp,
@@ -4628,7 +4628,7 @@ fn check_separations_hold(problem: &ConstrainedStressProblem<f64>, positions: &[
 
 /// Arbitrary multicriteria layout problem.
 ///
-/// Terms, weights and sample sizes are always valid input.
+/// Terms, weights and schedules are always valid input.
 #[derive(Clone, Debug)]
 pub struct FuzzMulticriteriaCase {
     /// The problem handed to [`MulticriteriaLayout::new`].
@@ -4647,14 +4647,11 @@ impl<'a> Arbitrary<'a> for FuzzMulticriteriaCase {
             nodes.push(LayoutNode { center, size });
         }
         let mut stress = Vec::new();
-        let mut overlaps = Vec::new();
         for source in 0..count {
             for destination in source + 1..count {
                 let distance = f64::from(u.int_in_range(1_u8..=255)?) / 16.0;
                 let weight = f64::from(u8::arbitrary(u)?) / 16.0;
                 stress.push(StressTerm { source, destination, distance, weight });
-                let weight = f64::from(u8::arbitrary(u)?) / 16.0;
-                overlaps.push(OverlapTerm { first: source, second: destination, weight });
             }
         }
         let mut crossings = Vec::new();
@@ -4685,55 +4682,75 @@ impl<'a> Arbitrary<'a> for FuzzMulticriteriaCase {
                 });
             }
         }
-        let mut size =
-            || -> arbitrary::Result<usize> { Ok(usize::from(u.int_in_range(1_u8..=64)?)) };
-        let sample_sizes =
-            SampleSizes { stress: size()?, crossing: size()?, radial: size()?, overlap: size()? };
+        let schedule = Schedule {
+            stress_tolerance: f64::from(u8::arbitrary(u)?) / 1024.0,
+            stress_sweeps: usize::from(u.int_in_range(0_u8..=64)?),
+            ramp_steps: usize::from(u.int_in_range(0_u8..=8)?),
+            blend: f64::from(u8::arbitrary(u)?) / 255.0,
+        };
         let problem = MulticriteriaProblem {
             nodes,
             stress,
-            crossings,
             radial,
-            overlaps,
-            sample_sizes,
-            seed: u64::arbitrary(u)?,
-            ..MulticriteriaProblem::default()
+            crossings,
+            avoid_overlaps: bool::arbitrary(u)?,
+            schedule,
         };
         Ok(Self { problem })
     }
 }
 
+/// Panics if two node rectangles overlap on both axes by more than rounding.
+fn assert_no_overlap(layout: &MulticriteriaLayout<f64>, nodes: &[LayoutNode<f64>]) {
+    for first in 0..nodes.len() {
+        for second in first + 1..nodes.len() {
+            let [left, right] = [layout.position(first), layout.position(second)];
+            let overlaps = (0..2).all(|axis| {
+                let gap = (left[axis] - right[axis]).abs();
+                let reach = f64::midpoint(nodes[first].size[axis], nodes[second].size[axis]);
+                let magnitude = left[axis].abs().max(right[axis].abs()) + reach;
+                reach - gap > 1e-9 * (1.0 + magnitude)
+            });
+            assert!(!overlaps, "nodes {first} and {second} overlap at {left:?} and {right:?}");
+        }
+    }
+}
+
 /// Check multicriteria layout invariants on arbitrary input.
 ///
-/// Steps the layout 200 times and verifies:
+/// Steps the layout 200 times, restores the best layout, and verifies:
 /// - the valid problem is accepted
-/// - every position, step loss and criterion loss stays finite after every step
-/// - a second run from the same problem gives bit-identical positions
+/// - every position, step objective and criterion value stays finite
+/// - with `avoid_overlaps`, no two node rectangles overlap after any step
 ///
 /// # Panics
 ///
 /// Panics if any invariant is violated.
 #[inline]
 pub fn check_multicriteria_layout_invariants(case: &FuzzMulticriteriaCase) {
-    let run = || {
-        let mut layout = MulticriteriaLayout::new(case.problem.clone()).expect("valid problem");
-        let mut trace = Vec::new();
-        for _ in 0..200 {
-            let loss = layout.step();
-            assert!(loss.is_finite(), "step loss {loss}");
-            for criterion in
-                [Criterion::Stress, Criterion::Crossing, Criterion::Radial, Criterion::Overlap]
-            {
-                let loss = layout.evaluate(criterion).loss;
-                assert!(loss.is_finite(), "{criterion:?} loss {loss}");
-            }
-            let positions = layout.positions().to_vec();
-            assert!(positions.iter().flatten().copied().all(f64::is_finite), "{positions:?}");
-            trace.push(positions);
+    let nodes = &case.problem.nodes;
+    let mut layout = MulticriteriaLayout::new(case.problem.clone()).expect("valid problem");
+    for step in 0..=200 {
+        if step == 200 {
+            layout.restore_best();
+        } else {
+            let objective = layout.step();
+            assert!(objective.is_finite(), "step objective {objective}");
         }
-        trace
-    };
-    assert_eq!(run(), run(), "the layout must be deterministic");
+        for criterion in
+            [Criterion::Stress, Criterion::Radial, Criterion::Crossing, Criterion::Overlap]
+        {
+            let value = layout.evaluate(criterion);
+            assert!(value.is_finite(), "{criterion:?} value {value}");
+        }
+        for node in 0..nodes.len() {
+            let position = layout.position(node);
+            assert!(position.into_iter().all(f64::is_finite), "{node}: {position:?}");
+        }
+        if case.problem.avoid_overlaps {
+            assert_no_overlap(&layout, nodes);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "arbitrary", feature = "std"))]

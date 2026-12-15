@@ -1,4 +1,4 @@
-# Records graphlayouts radial stress layouts (Brandes and Pich) for the multicriteria layout.
+# Records graphlayouts radial stress layouts (Brandes and Pich) and SPX crossing counts for the multicriteria layout.
 library(igraph)
 library(graphlayouts)
 library(jsonlite)
@@ -12,14 +12,18 @@ record <- function(name, g) {
   W <- 1 / D^2
   diag(W) <- 0
   xinit <- layout_with_mds(g) + matrix(runif(n * 2, -0.1, 0.1), n, 2)
-  x <- graphlayouts:::stress_major(xinit, W, D, 500, 1e-4)
-  x <- graphlayouts:::stress_radii(x, W, D, r, seq(0, 1, 0.2))
+  x0 <- graphlayouts:::stress_major(xinit, W, D, 500, 1e-4)
+  x <- graphlayouts:::stress_radii(x0, W, D, r, seq(0, 1, 0.2))
+  el <- as_edgelist(g, names = FALSE) - 1L
+  storage.mode(el) <- "integer"
+  spx <- graphlayouts:::spx_major(x0, W, D, el, 2, 500, 1e-4)
   list(
     name = name,
-    edges = as_edgelist(g, names = FALSE) - 1,
+    edges = el,
     radii = r,
     start = xinit,
-    expected = x
+    expected = x,
+    spx_crossings = graphlayouts:::count_crossings(spx, el)
   )
 }
 
