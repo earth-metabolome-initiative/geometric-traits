@@ -13,6 +13,12 @@ pub use constrained_stress::{
     ConstrainedStressError, ConstrainedStressLayout, ConstrainedStressProblem, StressTerms,
 };
 #[cfg(feature = "alloc")]
+pub mod multicriteria_layout;
+#[cfg(feature = "alloc")]
+pub use multicriteria_layout::{
+    MulticriteriaLayout, MulticriteriaLayoutError, MulticriteriaProblem,
+};
+#[cfg(feature = "alloc")]
 pub(crate) mod union_find;
 #[cfg(feature = "alloc")]
 pub use connected_components::ConnectedComponents;

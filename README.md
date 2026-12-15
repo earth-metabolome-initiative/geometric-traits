@@ -72,6 +72,7 @@ The table below lists the main algorithm entrypoints currently exported from `ge
 | **Force-Directed Layout** | `ForceAtlas2` | O(I·(V²+E)) exact, O(I·(V log V+E)) Barnes-Hut | [Jacomy et al. (2014)](https://doi.org/10.1371/journal.pone.0098679) |
 | **Fast-Multipole Multilevel Layout (TMAP)** | `Fmme` | O(L·I·(V log V + E)), L = coarsening levels | [Probst & Reymond (2020)](https://doi.org/10.1186/s13321-020-0416-x) |
 | **Constrained Stress Layout** | `ConstrainedStressLayout` | O(V² + K·(T + C·(V + C))) per step, T stress terms, C constraints, K ≤ 100 inner iterations | [Dwyer, Koren & Marriott (2006)](https://doi.org/10.1109/TVCG.2006.156) |
+| **Multicriteria Layout (stress, crossings, rings, overlap)** | `MulticriteriaLayout` | O(S + L·X) per step, S sampled terms, X sampled crossing terms, L line steps | [Ahmed et al. (2022)](https://doi.org/10.1109/TVCG.2022.3155564) |
 | **Random DAG Generation** | `RandomizedDAG` | O(V² log V) | Utility generator (needs `std` or `hashbrown`) |
 
 `CanonicalLabeling` returns a canonical order, a certificate and search statistics. Setting `CanonicalLabelingOptions::collect_automorphism_generators` to `true` also returns generators of the full label-preserving automorphism group, where `generator[v]` is the image of original dense vertex `v`. The generator vector is empty when collection is disabled or the graph is asymmetric, excludes the identity and need not be minimal.

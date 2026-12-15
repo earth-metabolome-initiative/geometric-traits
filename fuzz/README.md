@@ -453,3 +453,20 @@ and to run the crash cases:
 ```bash
 cargo +nightly fuzz run constrained_stress fuzz/artifacts/constrained_stress/crash-<hash>
 ```
+
+### Multicriteria layout
+
+The multicriteria layout harness builds a problem of up to twelve nodes with arbitrary centres and sizes, a weighted stress and overlap term for every pair, up to sixteen crossing terms, radial terms on arbitrary rings and arbitrary sample sizes and seed. It steps the layout 200 times and checks:
+
+- every position, step loss and criterion loss stays finite
+- a second run gives bit-identical positions
+
+```bash
+cargo +nightly fuzz run multicriteria_layout
+```
+
+and to run the crash cases:
+
+```bash
+cargo +nightly fuzz run multicriteria_layout fuzz/artifacts/multicriteria_layout/crash-<hash>
+```

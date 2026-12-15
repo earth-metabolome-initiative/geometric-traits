@@ -28,6 +28,10 @@ use crate::{
                 Axis, ConstrainedStressLayout, ConstrainedStressProblem, GroupPadding, LayoutGroup,
                 LayoutNode, SeparationConstraint, StressTerm,
             },
+            multicriteria_layout::{
+                Criterion, CrossingTerm, MulticriteriaLayout, MulticriteriaProblem, OverlapTerm,
+                RadialTerm, SampleSizes,
+            },
             randomized_graphs::{
                 barabasi_albert, chung_lu, erdos_renyi_gnm, erdos_renyi_gnp,
                 random_geometric_graph, watts_strogatz,
@@ -4622,6 +4626,116 @@ fn check_separations_hold(problem: &ConstrainedStressProblem<f64>, positions: &[
     }
 }
 
+/// Arbitrary multicriteria layout problem.
+///
+/// Terms, weights and sample sizes are always valid input.
+#[derive(Clone, Debug)]
+pub struct FuzzMulticriteriaCase {
+    /// The problem handed to [`MulticriteriaLayout::new`].
+    pub problem: MulticriteriaProblem<f64>,
+}
+
+impl<'a> Arbitrary<'a> for FuzzMulticriteriaCase {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let count = usize::from(u.int_in_range(1_u8..=12)?);
+        let mut value =
+            |scale: f64| -> arbitrary::Result<f64> { Ok(f64::from(i16::arbitrary(u)?) / scale) };
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let center = [value(8.0)?, value(8.0)?];
+            let size = [value(4096.0)?.abs(), value(4096.0)?.abs()];
+            nodes.push(LayoutNode { center, size });
+        }
+        let mut stress = Vec::new();
+        let mut overlaps = Vec::new();
+        for source in 0..count {
+            for destination in source + 1..count {
+                let distance = f64::from(u.int_in_range(1_u8..=255)?) / 16.0;
+                let weight = f64::from(u8::arbitrary(u)?) / 16.0;
+                stress.push(StressTerm { source, destination, distance, weight });
+                let weight = f64::from(u8::arbitrary(u)?) / 16.0;
+                overlaps.push(OverlapTerm { first: source, second: destination, weight });
+            }
+        }
+        let mut crossings = Vec::new();
+        if count >= 4 {
+            for _ in 0..u.int_in_range(0_u8..=16)? {
+                let mut order: Vec<usize> = (0..count).collect();
+                for slot in 0..4 {
+                    let other = slot + u.choose_index(count - slot)?;
+                    order.swap(slot, other);
+                }
+                let weight = f64::from(u8::arbitrary(u)?) / 16.0;
+                crossings.push(CrossingTerm {
+                    first: [order[0], order[1]],
+                    second: [order[2], order[3]],
+                    weight,
+                });
+            }
+        }
+        let mut radial = Vec::new();
+        for node in 0..count {
+            if bool::arbitrary(u)? {
+                radial.push(RadialTerm {
+                    node,
+                    center: [f64::from(i8::arbitrary(u)?), f64::from(i8::arbitrary(u)?)],
+                    radius: f64::from(u8::arbitrary(u)?) / 16.0,
+                    aspect: f64::from(u.int_in_range(1_u8..=64)?) / 16.0,
+                    weight: f64::from(u8::arbitrary(u)?) / 16.0,
+                });
+            }
+        }
+        let mut size =
+            || -> arbitrary::Result<usize> { Ok(usize::from(u.int_in_range(1_u8..=64)?)) };
+        let sample_sizes =
+            SampleSizes { stress: size()?, crossing: size()?, radial: size()?, overlap: size()? };
+        let problem = MulticriteriaProblem {
+            nodes,
+            stress,
+            crossings,
+            radial,
+            overlaps,
+            sample_sizes,
+            seed: u64::arbitrary(u)?,
+            ..MulticriteriaProblem::default()
+        };
+        Ok(Self { problem })
+    }
+}
+
+/// Check multicriteria layout invariants on arbitrary input.
+///
+/// Steps the layout 200 times and verifies:
+/// - the valid problem is accepted
+/// - every position, step loss and criterion loss stays finite after every step
+/// - a second run from the same problem gives bit-identical positions
+///
+/// # Panics
+///
+/// Panics if any invariant is violated.
+#[inline]
+pub fn check_multicriteria_layout_invariants(case: &FuzzMulticriteriaCase) {
+    let run = || {
+        let mut layout = MulticriteriaLayout::new(case.problem.clone()).expect("valid problem");
+        let mut trace = Vec::new();
+        for _ in 0..200 {
+            let loss = layout.step();
+            assert!(loss.is_finite(), "step loss {loss}");
+            for criterion in
+                [Criterion::Stress, Criterion::Crossing, Criterion::Radial, Criterion::Overlap]
+            {
+                let loss = layout.evaluate(criterion).loss;
+                assert!(loss.is_finite(), "{criterion:?} loss {loss}");
+            }
+            let positions = layout.positions().to_vec();
+            assert!(positions.iter().flatten().copied().all(f64::is_finite), "{positions:?}");
+            trace.push(positions);
+        }
+        trace
+    };
+    assert_eq!(run(), run(), "the layout must be deterministic");
+}
+
 #[cfg(all(test, feature = "arbitrary", feature = "std"))]
 mod tests {
     use std::{
@@ -4930,6 +5044,18 @@ mod tests {
             let case = FuzzConstrainedStressCase::arbitrary(&mut Unstructured::new(&bytes))
                 .expect("enough bytes");
             check_constrained_stress_invariants(&case);
+        }
+    }
+
+    #[test]
+    fn test_check_multicriteria_layout_invariants_smoke() {
+        for seed in 0_u8..32 {
+            let bytes: Vec<u8> = (0..1024_u16)
+                .map(|index| u8::try_from((u16::from(seed) * 31 + index * 17) % 256).unwrap())
+                .collect();
+            let case = FuzzMulticriteriaCase::arbitrary(&mut Unstructured::new(&bytes))
+                .expect("enough bytes");
+            check_multicriteria_layout_invariants(&case);
         }
     }
 
