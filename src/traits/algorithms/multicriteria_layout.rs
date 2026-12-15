@@ -7,6 +7,10 @@
 //! 2019), and with `avoid_overlaps` every sweep ends in the VPSC projection of
 //! IPSep-CoLa (Dwyer, Koren and Marriott, TVCG 2006).
 //!
+//! In those sweeps a node held by stress takes the radial term's Hessian,
+//! clamped to be positive semidefinite, in place of its majorant, so turning
+//! around the centre costs only what it costs the radial stress.
+//!
 //! # Example
 //!
 //! ```
@@ -394,6 +398,9 @@ pub struct MulticriteriaLayout<F> {
     stress_weights: Vec<F>,
     numerators: [Vec<F>; 2],
     denominators: [Vec<F>; 2],
+    /// Per node, the `xx`, `yy` and `xy` entries of the rank-one parts of the
+    /// turning radial Hessians.
+    turning: [Vec<F>; 3],
     pushes: Vec<usize>,
     force: [Vec<F>; 2],
     /// Positions as `[x, y]` for the crossing tests.
@@ -444,6 +451,7 @@ impl<F: Float> MulticriteriaLayout<F> {
             stress_weights,
             numerators: [zeros(), zeros()],
             denominators: [zeros(), zeros()],
+            turning: [zeros(), zeros(), zeros()],
             pushes: alloc::vec![0; count],
             force: [zeros(), zeros()],
             points: Vec::with_capacity(count),
@@ -627,26 +635,51 @@ impl<F: Float> MulticriteriaLayout<F> {
         stress
     }
 
-    /// Adds `blend` times the radial majorant of every term and returns the
-    /// radial stress.
-    fn accumulate_radial(&mut self, blend: F) -> F {
+    /// Adds `blend` times the radial majorant of every term, or with `turning`
+    /// its clamped Hessian on nodes held by stress, and returns the radial
+    /// stress.
+    fn accumulate_radial(&mut self, blend: F, turning: bool) -> F {
         let [xs, ys] = &self.coordinates;
         let mut radial = F::zero();
         for term in &self.radial {
             let node = term.node;
             let squeeze = term.aspect.recip();
-            let squeeze = squeeze * squeeze;
             let (x, y) = (xs[node] - term.center[0], ys[node] - term.center[1]);
-            let norm = (squeeze * x * x + y * y).sqrt();
+            let norm = (squeeze * x).hypot(y);
             let residual = norm - term.radius;
             radial = radial + term.weight * residual * residual;
-            let scale = if norm > coincident() { term.radius / norm } else { F::zero() };
             let weight = blend * term.weight;
-            for (axis, (factor, offset)) in [(squeeze, x), (F::one(), y)].into_iter().enumerate() {
-                self.numerators[axis][node] = self.numerators[axis][node]
-                    + weight * factor * (term.center[axis] + scale * offset);
-                self.denominators[axis][node] = self.denominators[axis][node] + weight * factor;
+            let diagonal = [squeeze * squeeze, F::one()];
+            let held = turning && blend < F::one() && self.stress_weights[node] > F::zero();
+            if !held || norm <= coincident() {
+                let scale = if norm > coincident() { term.radius / norm } else { F::zero() };
+                for (axis, offset) in [x, y].into_iter().enumerate() {
+                    self.numerators[axis][node] = self.numerators[axis][node]
+                        + weight * diagonal[axis] * (term.center[axis] + scale * offset);
+                    self.denominators[axis][node] =
+                        self.denominators[axis][node] + weight * diagonal[axis];
+                }
+                continue;
             }
+            // Tangential curvature of the radial stress over its radial one.
+            let tangential = (F::one() - term.radius / norm).max(F::zero());
+            let radial_only = F::one() - tangential;
+            let gradient = [diagonal[0] * x / norm, y / norm];
+            let along = gradient[0] * term.center[0] + gradient[1] * term.center[1];
+            for axis in 0..2 {
+                self.numerators[axis][node] = self.numerators[axis][node]
+                    + weight
+                        * (term.radius * gradient[axis]
+                            + tangential * diagonal[axis] * term.center[axis]
+                            + radial_only * gradient[axis] * along);
+                self.denominators[axis][node] =
+                    self.denominators[axis][node] + weight * tangential * diagonal[axis];
+            }
+            let rank_one = weight * radial_only;
+            let [xx, yy, xy] = &mut self.turning;
+            xx[node] = xx[node] + rank_one * gradient[0] * gradient[0];
+            yy[node] = yy[node] + rank_one * gradient[1] * gradient[1];
+            xy[node] = xy[node] + rank_one * gradient[0] * gradient[1];
         }
         radial
     }
@@ -707,25 +740,55 @@ impl<F: Float> MulticriteriaLayout<F> {
                 self.denominators[axis][node] = keep * self.stress_weights[node];
             }
         }
-        let radial = self.accumulate_radial(blend);
+        let refining = self.phase == Phase::Refinement;
+        let radial = self.accumulate_radial(blend, refining);
         let objective = keep * stress + blend * radial;
-        if self.phase == Phase::Refinement {
+        if refining {
             let crossings = self.accumulate_crossings();
             self.record(crossings, objective);
         }
-        for axis in 0..2 {
-            for (node, coordinate) in self.coordinates[axis].iter_mut().enumerate() {
-                let denominator = self.denominators[axis][node];
-                if denominator > F::zero() {
-                    *coordinate = self.numerators[axis][node] / denominator;
-                }
-            }
-        }
+        self.solve();
         if self.avoid_overlaps {
             self.projection.project(&mut self.coordinates, &self.sizes, Some(&self.denominators));
         }
         self.advance(stress);
         objective
+    }
+
+    /// Moves every node to the minimum of its quadratic model, leaving a node
+    /// without terms in place.
+    ///
+    /// The model's matrix is the diagonal `denominators` plus the rank-one
+    /// `turning` parts, which join the diagonal for the overlap projection.
+    fn solve(&mut self) {
+        let [xx, yy, xy] = &mut self.turning;
+        for node in 0..xx.len() {
+            let [low, high] = [self.denominators[0][node], self.denominators[1][node]];
+            let [first, second] = [self.numerators[0][node], self.numerators[1][node]];
+            let [x_curvature, y_curvature, coupling] = [xx[node], yy[node], xy[node]];
+            if coupling == F::zero() && x_curvature == F::zero() && y_curvature == F::zero() {
+                if low > F::zero() {
+                    self.coordinates[0][node] = first / low;
+                }
+                if high > F::zero() {
+                    self.coordinates[1][node] = second / high;
+                }
+                continue;
+            }
+            // Expanded so that a single rank-one part cannot cancel.
+            let determinant = low * high
+                + low * y_curvature
+                + high * x_curvature
+                + (x_curvature * y_curvature - coupling * coupling).max(F::zero());
+            let [x_total, y_total] = [low + x_curvature, high + y_curvature];
+            self.coordinates[0][node] = (y_total * first - coupling * second) / determinant;
+            self.coordinates[1][node] = (x_total * second - coupling * first) / determinant;
+            self.denominators[0][node] = x_total;
+            self.denominators[1][node] = y_total;
+            xx[node] = F::zero();
+            yy[node] = F::zero();
+            xy[node] = F::zero();
+        }
     }
 
     /// Moves to the next phase once the current one is over.
