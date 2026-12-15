@@ -61,7 +61,7 @@
 //! assert!(solver.crossings().abs() < 1e-12);
 //! ```
 
-use alloc::vec::Vec;
+use alloc::{collections::BinaryHeap, vec::Vec};
 use core::cmp::Ordering;
 
 use num_traits::Float;
@@ -433,35 +433,26 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
         }
         curves.lines.retain(|line| region.meets_line(line, tolerance));
         curves.circles.retain(|circle| region.meets_circle(circle, tolerance));
-        let mut candidates = curves.candidates(placement.preferred);
-        candidates.retain(|point| region.contains(*point, tolerance));
-        let mut ranked: Vec<(F, Point<F>)> = candidates
-            .into_iter()
-            .map(|point| (squared_norm(sub(point, placement.preferred)), point))
-            .collect();
-        ranked.sort_by(|left, right| {
-            left.0
-                .partial_cmp(&right.0)
-                .unwrap_or(Ordering::Equal)
-                .then(left.1[0].partial_cmp(&right.1[0]).unwrap_or(Ordering::Equal))
-                .then(left.1[1].partial_cmp(&right.1[1]).unwrap_or(Ordering::Equal))
-        });
-        let least = least_crossings(pairs);
-        let mut best: Option<(Point<F>, F)> = None;
-        for (_, point) in ranked {
-            if best.is_some_and(|(_, crossings)| crossings <= least) {
-                break;
-            }
-            let crossings = incident_crossings(pairs, point);
-            if best.is_some_and(|(_, lowest)| crossings >= lowest) {
-                continue;
-            }
-            let limit = clearance - tolerance;
-            if obstacles.iter().all(|obstacle| obstacle.distance(point) >= limit) {
-                best = Some((point, crossings));
-            }
-        }
-        best.map(|(point, _)| {
+        curves.dedup_circles();
+        let limit = clearance - tolerance;
+        let valid =
+            |point: Point<F>| obstacles.iter().all(|obstacle| obstacle.distance(point) >= limit);
+        let (reach, extent) =
+            self.nodes.iter().fold((F::zero(), F::zero()), |(reach, extent), rectangle| {
+                let [x, y] = rectangle.center;
+                let [width, height] = rectangle.size;
+                (reach.max(x.abs()).max(y.abs()), extent.max(width).max(height))
+            });
+        let magnitude = (region.center[0].abs().max(region.center[1].abs()) + region.radius)
+            .max(reach)
+            + extent
+            + clearance;
+        let per_line = 1 + curves.lines.len() + 2 * curves.circles.len();
+        let mut search =
+            Search::new(pairs, placement.preferred, region, tolerance, magnitude, per_line, &valid);
+        search.offer_preferred();
+        search.collect(&curves);
+        search.select().map(|point| {
             let inside = region.project(point);
             (inside, incident_crossings(pairs, inside))
         })
@@ -670,9 +661,17 @@ impl<F: Float> Hull<F> {
         for [start, end] in self.edges() {
             let direction = unit(sub(end, start));
             let outward = [direction[1], -direction[0]];
-            curves.lines.push(Line { point: add(start, scale(outward, clearance)), direction });
+            curves.lines.push(Line {
+                point: add(start, scale(outward, clearance)),
+                direction,
+                apex: false,
+            });
             if self.len == 2 {
-                curves.lines.push(Line { point: sub(start, scale(outward, clearance)), direction });
+                curves.lines.push(Line {
+                    point: sub(start, scale(outward, clearance)),
+                    direction,
+                    apex: false,
+                });
             }
         }
     }
@@ -702,7 +701,7 @@ impl<F: Float> Hull<F> {
                 reference[0] * cosine - reference[1] * sine,
                 reference[0] * sine + reference[1] * cosine,
             ];
-            curves.lines.push(Line { point: apex, direction });
+            curves.lines.push(Line { point: apex, direction, apex: true });
         }
     }
 }
@@ -736,6 +735,8 @@ struct Line<F> {
     point: Point<F>,
     /// Unit direction.
     direction: Point<F>,
+    /// Whether `point` is the centre of a node other than the moved one.
+    apex: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -750,16 +751,199 @@ struct Curves<F> {
 }
 
 impl<F: Float> Curves<F> {
-    /// `preferred`, its projections onto every curve and the intersections of
-    /// every two curves.
-    fn candidates(&self, preferred: Point<F>) -> Vec<Point<F>> {
-        let mut points = Vec::new();
-        points.push(preferred);
-        for line in &self.lines {
-            let along = dot(sub(preferred, line.point), line.direction);
-            points.push(add(line.point, scale(line.direction, along)));
+    /// Drops every circle equal to an earlier one.
+    fn dedup_circles(&mut self) {
+        let key = |circle: &Circle<F>| [circle.center[0], circle.center[1], circle.radius];
+        let mut order: Vec<usize> = (0..self.circles.len()).collect();
+        order.sort_by(|&left, &right| {
+            key(&self.circles[left])
+                .partial_cmp(&key(&self.circles[right]))
+                .unwrap_or(Ordering::Equal)
+                .then(left.cmp(&right))
+        });
+        let mut kept = alloc::vec![true; self.circles.len()];
+        for window in order.windows(2) {
+            if key(&self.circles[window[0]]) == key(&self.circles[window[1]]) {
+                kept[window[1]] = false;
+            }
         }
-        for circle in &self.circles {
+        let mut index = 0;
+        self.circles.retain(|_| {
+            index += 1;
+            kept[index - 1]
+        });
+    }
+}
+
+/// A candidate position with its weighted crossings up to `Search::slack`,
+/// its squared distance to the preferred position and the rank of its curves
+/// in the order candidates are made.
+#[derive(Debug, Clone, Copy)]
+struct Candidate<F> {
+    estimate: F,
+    distance: F,
+    point: Point<F>,
+    order: usize,
+}
+
+impl<F: Float> Candidate<F> {
+    /// Orders by distance to the preferred position, then by coordinates,
+    /// then by the order candidates are made.
+    fn rank(&self, other: &Self) -> Ordering {
+        self.distance
+            .partial_cmp(&other.distance)
+            .unwrap_or(Ordering::Equal)
+            .then(self.point[0].partial_cmp(&other.point[0]).unwrap_or(Ordering::Equal))
+            .then(self.point[1].partial_cmp(&other.point[1]).unwrap_or(Ordering::Equal))
+            .then(self.order.cmp(&other.order))
+    }
+}
+
+impl<F: Float> PartialEq for Candidate<F> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<F: Float> Eq for Candidate<F> {}
+
+impl<F: Float> PartialOrd for Candidate<F> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Reversed, so a [`BinaryHeap`] pops the least estimate of the best rank
+/// first.
+impl<F: Float> Ord for Candidate<F> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.estimate.partial_cmp(&self.estimate).unwrap_or(Ordering::Equal).then(other.rank(self))
+    }
+}
+
+/// The candidates of one move with their estimated crossings.
+///
+/// A pair crosses at the positions beyond its segment seen from its anchor,
+/// the intersection of three half-planes, which meets a line in an interval.
+/// The candidates on each line, sorted along it, count every pair from that
+/// interval and call [`segments_meet`] only within `margin` of the boundary
+/// of a half-plane, so every pair counts as [`incident_crossings`] counts it.
+struct Search<'a, F> {
+    pairs: &'a [Pair<F>],
+    preferred: Point<F>,
+    region: Bounds<F>,
+    tolerance: F,
+    /// Values of orientations below which rounding may flip their sign.
+    margin: F,
+    /// Bound on the rounding gap between an estimate and the crossings.
+    slack: F,
+    /// The sign of the orientation of the segment against the anchor of each
+    /// pair, zero for pairs read with [`segments_meet`] at every candidate.
+    signs: Vec<F>,
+    degenerate: Vec<usize>,
+    valid: &'a dyn Fn(Point<F>) -> bool,
+    /// Crossings of a valid candidate, above which no candidate is kept.
+    bound: Option<F>,
+    found: Vec<Candidate<F>>,
+    line_points: Vec<(F, Point<F>, usize)>,
+    /// Weight entering the count at each candidate of a line.
+    steps: Vec<F>,
+    /// Weight of the pairs read with [`segments_meet`] at each candidate of a
+    /// line.
+    checked: Vec<F>,
+}
+
+impl<'a, F: Float> Search<'a, F> {
+    /// `magnitude` bounds every coordinate of the nodes and of the region,
+    /// and `per_line` the candidates on one line.
+    fn new(
+        pairs: &'a [Pair<F>],
+        preferred: Point<F>,
+        region: Bounds<F>,
+        tolerance: F,
+        magnitude: F,
+        per_line: usize,
+        valid: &'a dyn Fn(Point<F>) -> bool,
+    ) -> Self {
+        let two = F::one() + F::one();
+        let margin = magnitude * magnitude * F::epsilon() * two.powi(16);
+        // Products of coordinate differences stay finite.
+        let sweeps = margin.is_normal() && (magnitude * magnitude * two.powi(6)).is_finite();
+        let mut signs = Vec::with_capacity(pairs.len());
+        let mut degenerate = Vec::new();
+        for (index, pair) in pairs.iter().enumerate() {
+            let [start, end] = pair.segment;
+            let orientation = cross(sub(end, start), sub(pair.anchor, start));
+            if sweeps && orientation.abs() >= margin {
+                signs.push(orientation.signum());
+            } else {
+                signs.push(F::zero());
+                degenerate.push(index);
+            }
+        }
+        let total = pairs.iter().fold(F::zero(), |sum, pair| sum + pair.weight.abs());
+        // Sums of integers below the inverse epsilon are exact.
+        let exact = total * F::epsilon() <= F::one()
+            && pairs.iter().all(|pair| pair.weight.fract() == F::zero());
+        let operations = if exact {
+            F::zero()
+        } else {
+            F::from(8 * (pairs.len() + 1) + 2 * per_line).unwrap_or_else(F::infinity)
+        };
+        Self {
+            pairs,
+            preferred,
+            region,
+            tolerance,
+            margin,
+            slack: F::epsilon() * total * operations,
+            signs,
+            degenerate,
+            valid,
+            bound: None,
+            found: Vec::new(),
+            line_points: Vec::new(),
+            steps: Vec::new(),
+            checked: Vec::new(),
+        }
+    }
+
+    fn admits(&self, point: Point<F>) -> bool {
+        point.iter().all(|value| value.is_finite()) && self.region.contains(point, self.tolerance)
+    }
+
+    fn offer(&mut self, point: Point<F>, estimate: F, order: usize) {
+        if self.bound.is_some_and(|bound| estimate > bound + self.slack) {
+            return;
+        }
+        let distance = squared_norm(sub(point, self.preferred));
+        self.found.push(Candidate { estimate, distance, point, order });
+    }
+
+    /// Offers the preferred position, whose crossings bound the kept
+    /// candidates when it is valid.
+    fn offer_preferred(&mut self) {
+        if self.admits(self.preferred) {
+            let crossings = incident_crossings(self.pairs, self.preferred);
+            if (self.valid)(self.preferred) {
+                self.bound = Some(crossings);
+            }
+            self.offer(self.preferred, crossings, 0);
+        }
+    }
+
+    fn offer_counted(&mut self, point: Point<F>, order: usize) {
+        if self.admits(point) {
+            self.offer(point, incident_crossings(self.pairs, point), order);
+        }
+    }
+
+    /// Offers the projections of the preferred position onto every curve and
+    /// the intersections of every two curves, numbered in that order.
+    fn collect(&mut self, curves: &Curves<F>) {
+        let preferred = self.preferred;
+        let mut order = 1 + curves.lines.len();
+        for circle in &curves.circles {
             let offset = sub(preferred, circle.center);
             let length = norm(offset);
             let direction = if length > F::zero() {
@@ -767,18 +951,34 @@ impl<F: Float> Curves<F> {
             } else {
                 [F::one(), F::zero()]
             };
-            points.push(add(circle.center, scale(direction, circle.radius)));
+            self.offer_counted(add(circle.center, scale(direction, circle.radius)), order);
+            order += 1;
         }
-        for (index, first) in self.lines.iter().enumerate() {
-            for second in &self.lines[index + 1..] {
+        for (index, first) in curves.lines.iter().enumerate() {
+            let mut points = core::mem::take(&mut self.line_points);
+            points.clear();
+            let mut push = |along: F, order: usize| {
+                let point = add(first.point, scale(first.direction, along));
+                if self.admits(point) {
+                    points.push((along, point, order));
+                }
+            };
+            push(dot(sub(preferred, first.point), first.direction), 1 + index);
+            for second in &curves.lines[index + 1..] {
+                // The centre of another node is never valid.
+                if first.apex && second.apex && first.point == second.point {
+                    continue;
+                }
                 let denominator = cross(first.direction, second.direction);
                 if denominator != F::zero() {
-                    let along =
-                        cross(sub(second.point, first.point), second.direction) / denominator;
-                    points.push(add(first.point, scale(first.direction, along)));
+                    push(
+                        cross(sub(second.point, first.point), second.direction) / denominator,
+                        order,
+                    );
+                    order += 1;
                 }
             }
-            for circle in &self.circles {
+            for circle in &curves.circles {
                 let offset = sub(first.point, circle.center);
                 let middle = dot(offset, first.direction);
                 let discriminant =
@@ -786,13 +986,16 @@ impl<F: Float> Curves<F> {
                 if discriminant >= F::zero() {
                     let root = discriminant.sqrt();
                     for along in [-middle - root, -middle + root] {
-                        points.push(add(first.point, scale(first.direction, along)));
+                        push(along, order);
+                        order += 1;
                     }
                 }
             }
+            self.sweep(first, &mut points);
+            self.line_points = points;
         }
-        for (index, first) in self.circles.iter().enumerate() {
-            for second in &self.circles[index + 1..] {
+        for (index, first) in curves.circles.iter().enumerate() {
+            for second in &curves.circles[index + 1..] {
                 let offset = sub(second.center, first.center);
                 let distance = norm(offset);
                 if distance == F::zero()
@@ -809,12 +1012,164 @@ impl<F: Float> Curves<F> {
                 let direction = scale(offset, distance.recip());
                 let base = add(first.center, scale(direction, along));
                 let normal = [-direction[1], direction[0]];
-                points.push(add(base, scale(normal, height)));
-                points.push(sub(base, scale(normal, height)));
+                self.offer_counted(add(base, scale(normal, height)), order);
+                self.offer_counted(sub(base, scale(normal, height)), order + 1);
+                order += 2;
             }
         }
-        points.retain(|point| point.iter().all(|value| value.is_finite()));
-        points
+    }
+
+    /// Offers the candidates at parameters `points` of `line`, counting their
+    /// crossings in one pass along it.
+    fn sweep(&mut self, line: &Line<F>, points: &mut [(F, Point<F>, usize)]) {
+        if points.is_empty() {
+            return;
+        }
+        points.sort_unstable_by(|left, right| {
+            left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal)
+        });
+        let count = points.len();
+        let (low, high) = (points[0].0, points[count - 1].0);
+        let first_from = |at: F| points.partition_point(|&(along, ..)| along < at);
+        let first_after = |at: F| points.partition_point(|&(along, ..)| along <= at);
+        let mut steps = core::mem::take(&mut self.steps);
+        steps.clear();
+        steps.resize(count + 1, F::zero());
+        let mut checked = core::mem::take(&mut self.checked);
+        checked.clear();
+        checked.resize(count, F::zero());
+        let mut check = |pair: usize, from: usize, to: usize| {
+            for (slot, &(_, point, _)) in checked[from..to].iter_mut().zip(&points[from..to]) {
+                *slot = *slot + self.meets(pair, point);
+            }
+        };
+        for &pair in &self.degenerate {
+            check(pair, 0, count);
+        }
+        for (index, pair) in self.pairs.iter().enumerate() {
+            let sign = self.signs[index];
+            if sign == F::zero() {
+                continue;
+            }
+            let [start, end] = pair.segment;
+            let [along_segment, to_start, to_end] =
+                [sub(end, start), sub(start, pair.anchor), sub(end, pair.anchor)];
+            let from_anchor = sub(line.point, pair.anchor);
+            let forms = [
+                (
+                    -sign * cross(along_segment, sub(line.point, start)),
+                    -sign * cross(along_segment, line.direction),
+                ),
+                (sign * cross(to_start, from_anchor), sign * cross(to_start, line.direction)),
+                (-sign * cross(to_end, from_anchor), -sign * cross(to_end, line.direction)),
+            ];
+            let (mut maybe, mut inside) =
+                ([F::neg_infinity(), F::infinity()], [F::neg_infinity(), F::infinity()]);
+            for (value, slope) in forms {
+                if slope > F::zero() {
+                    maybe[0] = maybe[0].max((-self.margin - value) / slope);
+                    inside[0] = inside[0].max((self.margin - value) / slope);
+                } else if slope < F::zero() {
+                    maybe[1] = maybe[1].min((-self.margin - value) / slope);
+                    inside[1] = inside[1].min((self.margin - value) / slope);
+                } else {
+                    if value < -self.margin {
+                        maybe = [F::infinity(), F::neg_infinity()];
+                    }
+                    if value < self.margin {
+                        inside = [F::infinity(), F::neg_infinity()];
+                    }
+                }
+            }
+            if maybe[0] > maybe[1] || maybe[1] < low || maybe[0] > high {
+                continue;
+            }
+            if inside[0] < inside[1] {
+                let enter = if inside[0] < low { 0 } else { first_after(inside[0]) };
+                let leave = if inside[1] > high { count } else { first_from(inside[1]) };
+                if enter < leave {
+                    steps[enter] = steps[enter] + pair.weight;
+                    steps[leave] = steps[leave] - pair.weight;
+                }
+                if enter > 0 && points[enter - 1].0 >= maybe[0] {
+                    check(index, first_from(maybe[0]), enter);
+                }
+                if leave < count && points[leave].0 <= maybe[1] {
+                    check(index, leave, first_after(maybe[1]));
+                }
+            } else {
+                check(index, first_from(maybe[0]), first_after(maybe[1]));
+            }
+        }
+        let mut counted = F::zero();
+        let mut lowest: Option<(F, Point<F>)> = None;
+        for (index, &(_, point, order)) in points.iter().enumerate() {
+            counted = counted + steps[index];
+            let estimate = counted + checked[index];
+            if lowest.is_none_or(|(least, _)| estimate < least) {
+                lowest = Some((estimate, point));
+            }
+            self.offer(point, estimate, order);
+        }
+        self.steps = steps;
+        self.checked = checked;
+        if let Some((estimate, point)) = lowest {
+            self.tighten(estimate, point);
+        }
+    }
+
+    /// Lowers the bound to the crossings at `point` when it is valid and
+    /// its `estimate` promises fewer.
+    fn tighten(&mut self, estimate: F, point: Point<F>) {
+        if self.bound.is_some_and(|bound| estimate + self.slack >= bound) {
+            return;
+        }
+        let crossings = incident_crossings(self.pairs, point);
+        if self.bound.is_none_or(|bound| crossings < bound) && (self.valid)(point) {
+            self.bound = Some(crossings);
+        }
+    }
+
+    /// The weight of `pair` when it crosses with the node at `point`, else
+    /// zero.
+    fn meets(&self, pair: usize, point: Point<F>) -> F {
+        let pair = &self.pairs[pair];
+        if segments_meet(point, pair.anchor, pair.segment[0], pair.segment[1]) {
+            pair.weight
+        } else {
+            F::zero()
+        }
+    }
+
+    /// The valid candidate of least crossings, closest to the preferred
+    /// position among them.
+    fn select(mut self) -> Option<Point<F>> {
+        if let Some(bound) = self.bound {
+            let limit = bound + self.slack;
+            self.found.retain(|candidate| candidate.estimate <= limit);
+        }
+        let mut heap = BinaryHeap::from(self.found);
+        let mut best: Option<(F, Candidate<F>)> = None;
+        while let Some(candidate) = heap.pop() {
+            let floor = candidate.estimate - self.slack;
+            if let Some((lowest, chosen)) = &best {
+                if floor > *lowest {
+                    break;
+                }
+                if floor >= *lowest && candidate.rank(chosen) != Ordering::Less {
+                    continue;
+                }
+            }
+            let crossings = incident_crossings(self.pairs, candidate.point);
+            let better = best.as_ref().is_none_or(|(lowest, chosen)| {
+                crossings < *lowest
+                    || (crossings == *lowest && candidate.rank(chosen) == Ordering::Less)
+            });
+            if better && (self.valid)(candidate.point) {
+                best = Some((crossings, candidate));
+            }
+        }
+        best.map(|(_, candidate)| candidate.point)
     }
 }
 
@@ -879,7 +1234,7 @@ impl<F: Float> Bounds<F> {
                     ([center[0], center[1] - y], [F::one(), F::zero()]),
                     ([center[0], center[1] + y], [F::one(), F::zero()]),
                 ] {
-                    curves.lines.push(Line { point, direction });
+                    curves.lines.push(Line { point, direction, apex: false });
                 }
             }
         }
