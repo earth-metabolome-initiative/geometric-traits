@@ -29,7 +29,7 @@ use crate::{
                 LayoutNode, SeparationConstraint, StressTerm,
             },
             crossing_minimal_position::{
-                CrossingMinimalPosition, Placement, Region, StraightLineDrawing,
+                CrossingMinimalPosition, Placement, Region, StraightLineDrawing, Validity,
             },
             multicriteria_layout::{
                 Criterion, CrossingTerm, MulticriteriaLayout, MulticriteriaProblem, RadialTerm,
@@ -4686,7 +4686,8 @@ impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
     }
 }
 
-/// Check crossing-minimal position invariants on arbitrary input.
+/// Check crossing-minimal position invariants on arbitrary input under every
+/// [`Validity`].
 ///
 /// Verifies:
 /// - the valid drawing is accepted and its weighted crossings are finite and
@@ -4700,13 +4701,23 @@ impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
 /// Panics if any invariant is violated.
 #[inline]
 pub fn check_crossing_minimal_position_invariants(case: &FuzzCrossingMinimalPositionCase) {
+    for validity in [Validity::EdgesClearRectangles, Validity::RectanglesApart] {
+        check_crossing_minimal_position_invariants_under(case, validity);
+    }
+}
+
+fn check_crossing_minimal_position_invariants_under(
+    case: &FuzzCrossingMinimalPositionCase,
+    validity: Validity,
+) {
     let weights = &case.edge_weights;
     let weight = |first: usize, second: usize| {
         assert!(first < second, "weight called with {first} and {second}");
         f64::from(weights[first].wrapping_add(weights[second]) % 4)
     };
-    let mut solver =
-        CrossingMinimalPosition::new(case.drawing.clone(), weight).expect("valid drawing");
+    let mut solver = CrossingMinimalPosition::new(case.drawing.clone(), weight)
+        .expect("valid drawing")
+        .with_validity(validity);
     let crossings = solver.crossings();
     assert!(crossings.is_finite() && crossings >= 0.0, "crossings {crossings}");
     for (node, placement) in case.placements.iter().enumerate() {

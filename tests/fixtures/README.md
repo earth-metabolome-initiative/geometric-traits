@@ -245,6 +245,8 @@ g++ -std=c++17 -O2 -fopenmp -I "$OGDF/include" -I "$OGDF_BUILD/include/ogdf-rele
 ./generate | gzip -9 -n > tests/fixtures/crossing_minimal_position_ogdf.json.gz
 ```
 
+`crossing_minimal_position_routed.json.gz` is a stress layout of 24 rectangles and 37 edges whose caller routes edges around rectangles, with node `centers` and `sizes`, the `edges`, the crossing weight of every pair of edges at `weights[first][second]` for `first < second`, the `clearance` and the layout `unit` that sizes the placement regions. It is consumed by `tests/it/test_crossing_minimal_position.rs` with `Validity::RectanglesApart`.
+
 # Multicriteria Layout Fixtures
 
 `multicriteria_layout_graphlayouts.json.gz` records, for four graphs with their target radii and starting positions, the graphlayouts radial stress layout (Brandes and Pich) and the crossing count of its SPX layout (Devkota et al.), consumed by `tests/it/test_multicriteria_layout.rs`. Regenerate it from `tests/fixtures` with:
