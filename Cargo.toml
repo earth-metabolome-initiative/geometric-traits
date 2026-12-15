@@ -219,6 +219,10 @@ name = "constrained_stress"
 harness = false
 
 [[bench]]
+name = "crossing_minimal_position"
+harness = false
+
+[[bench]]
 name = "forceatlas2"
 harness = false
 

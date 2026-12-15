@@ -28,6 +28,9 @@ use crate::{
                 Axis, ConstrainedStressLayout, ConstrainedStressProblem, GroupPadding, LayoutGroup,
                 LayoutNode, SeparationConstraint, StressTerm,
             },
+            crossing_minimal_position::{
+                CrossingMinimalPosition, Placement, Region, StraightLineDrawing,
+            },
             randomized_graphs::{
                 barabasi_albert, chung_lu, erdos_renyi_gnm, erdos_renyi_gnp,
                 random_geometric_graph, watts_strogatz,
@@ -4622,6 +4625,121 @@ fn check_separations_hold(problem: &ConstrainedStressProblem<f64>, positions: &[
     }
 }
 
+/// Arbitrary straight-line drawing with a placement for every node.
+#[derive(Clone, Debug)]
+pub struct FuzzCrossingMinimalPositionCase {
+    /// The drawing handed to [`CrossingMinimalPosition::new`].
+    pub drawing: StraightLineDrawing<f64>,
+    /// Per edge byte, the weight of a pair is the sum of its two bytes modulo
+    /// four.
+    pub edge_weights: Vec<u8>,
+    /// One placement per node.
+    pub placements: Vec<Placement<f64>>,
+    /// Positive clearance.
+    pub clearance: f64,
+}
+
+impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let count = usize::from(u.int_in_range(1_u8..=10)?);
+        let mut nodes = Vec::with_capacity(count);
+        let mut placements = Vec::with_capacity(count);
+        for _ in 0..count {
+            let center = [f64::from(i16::arbitrary(u)?) / 8.0, f64::from(i16::arbitrary(u)?) / 8.0];
+            let size = [f64::from(u8::arbitrary(u)?) / 16.0, f64::from(u8::arbitrary(u)?) / 16.0];
+            nodes.push(LayoutNode { center, size });
+            let preferred = [
+                center[0] + f64::from(i8::arbitrary(u)?) / 4.0,
+                center[1] + f64::from(i8::arbitrary(u)?) / 4.0,
+            ];
+            let extent = [f64::from(u8::arbitrary(u)?) / 4.0, f64::from(u8::arbitrary(u)?) / 4.0];
+            let region = if bool::arbitrary(u)? {
+                Region::Disc { center, radius: extent[0] }
+            } else {
+                Region::Rectangle { center, size: extent }
+            };
+            placements.push(Placement { preferred, region });
+        }
+        let mut edges = Vec::new();
+        if count > 1 {
+            for _ in 0..u.int_in_range(0_u8..=20)? {
+                let source = u.choose_index(count)?;
+                let destination = (source + 1 + u.choose_index(count - 1)?) % count;
+                edges.push([source, destination]);
+            }
+        }
+        let mut edge_weights = Vec::with_capacity(edges.len());
+        for _ in 0..edges.len() {
+            edge_weights.push(u8::arbitrary(u)?);
+        }
+        let clearance = f64::from(u.int_in_range(1_u8..=64)?) / 64.0;
+        Ok(Self {
+            drawing: StraightLineDrawing { nodes, edges },
+            edge_weights,
+            placements,
+            clearance,
+        })
+    }
+}
+
+/// Check crossing-minimal position invariants on arbitrary input.
+///
+/// Verifies:
+/// - the valid drawing is accepted and its weighted crossings are finite and
+///   non-negative
+/// - every best position is finite, lies in its region and reports the
+///   crossings counted with the node moved there
+/// - rounds of node moves never increase the weighted crossings
+///
+/// # Panics
+///
+/// Panics if any invariant is violated.
+#[inline]
+pub fn check_crossing_minimal_position_invariants(case: &FuzzCrossingMinimalPositionCase) {
+    let weights = &case.edge_weights;
+    let weight = |first: usize, second: usize| {
+        assert!(first < second, "weight called with {first} and {second}");
+        f64::from(weights[first].wrapping_add(weights[second]) % 4)
+    };
+    let mut solver =
+        CrossingMinimalPosition::new(case.drawing.clone(), weight).expect("valid drawing");
+    let crossings = solver.crossings();
+    assert!(crossings.is_finite() && crossings >= 0.0, "crossings {crossings}");
+    for (node, placement) in case.placements.iter().enumerate() {
+        let Some(best) =
+            solver.best_position(node, placement, case.clearance).expect("valid placement")
+        else {
+            continue;
+        };
+        assert!(best.position.into_iter().all(f64::is_finite), "{best:?}");
+        let tolerance = 1e-6 * (1.0 + best.position[0].abs() + best.position[1].abs());
+        let inside = match placement.region {
+            Region::Disc { center, radius } => {
+                (best.position[0] - center[0]).hypot(best.position[1] - center[1])
+                    <= radius + tolerance
+            }
+            Region::Rectangle { center, size } => {
+                (0..2).all(|axis| {
+                    (best.position[axis] - center[axis]).abs() <= size[axis] / 2.0 + tolerance
+                })
+            }
+        };
+        assert!(inside, "{best:?} leaves {placement:?}");
+        let mut moved = case.drawing.clone();
+        moved.nodes[node].center = best.position;
+        let counted =
+            CrossingMinimalPosition::new(moved, weight).expect("valid drawing").crossings();
+        assert!((counted - best.crossings).abs() <= 1e-9, "{best:?} counts {counted}");
+    }
+    let mut previous = crossings;
+    for _ in 0..3 {
+        solver.minimize_crossings(&case.placements, case.clearance, 1).expect("valid placements");
+        let current = solver.crossings();
+        assert!(current <= previous, "crossings rose from {previous} to {current}");
+        previous = current;
+    }
+}
+
 #[cfg(all(test, feature = "arbitrary", feature = "std"))]
 mod tests {
     use std::{
@@ -4930,6 +5048,18 @@ mod tests {
             let case = FuzzConstrainedStressCase::arbitrary(&mut Unstructured::new(&bytes))
                 .expect("enough bytes");
             check_constrained_stress_invariants(&case);
+        }
+    }
+
+    #[test]
+    fn test_check_crossing_minimal_position_invariants_smoke() {
+        for seed in 0_u8..32 {
+            let bytes: Vec<u8> = (0..512_u16)
+                .map(|index| u8::try_from((u16::from(seed) * 31 + index * 17) % 256).unwrap())
+                .collect();
+            let case = FuzzCrossingMinimalPositionCase::arbitrary(&mut Unstructured::new(&bytes))
+                .expect("enough bytes");
+            check_crossing_minimal_position_invariants(&case);
         }
     }
 

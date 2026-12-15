@@ -296,3 +296,9 @@ name = "constrained_stress"
 path = "fuzz_targets/constrained_stress.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "crossing_minimal_position"
+path = "fuzz_targets/crossing_minimal_position.rs"
+test = false
+doc = false

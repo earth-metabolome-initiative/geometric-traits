@@ -13,6 +13,10 @@ pub use constrained_stress::{
     ConstrainedStressError, ConstrainedStressLayout, ConstrainedStressProblem, StressTerms,
 };
 #[cfg(feature = "alloc")]
+pub mod crossing_minimal_position;
+#[cfg(feature = "alloc")]
+pub use crossing_minimal_position::{CrossingMinimalPosition, CrossingMinimalPositionError};
+#[cfg(feature = "alloc")]
 pub(crate) mod union_find;
 #[cfg(feature = "alloc")]
 pub use connected_components::ConnectedComponents;
