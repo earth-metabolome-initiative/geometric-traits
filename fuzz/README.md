@@ -454,6 +454,24 @@ and to run the crash cases:
 cargo +nightly fuzz run constrained_stress fuzz/artifacts/constrained_stress/crash-<hash>
 ```
 
+### Crossing-minimal position
+
+The crossing-minimal position harness builds a straight-line drawing of up to ten nodes with arbitrary centres and sizes, up to twenty edges, a weight for every pair of edges, a disc or rectangle placement for every node and a positive clearance. It checks:
+
+- the weighted crossings are finite and non-negative
+- every best position is finite, lies in its region and reports the crossings counted with the node moved there
+- three rounds of node moves never increase the weighted crossings
+
+```bash
+cargo +nightly fuzz run crossing_minimal_position
+```
+
+and to run the crash cases:
+
+```bash
+cargo +nightly fuzz run crossing_minimal_position fuzz/artifacts/crossing_minimal_position/crash-<hash>
+```
+
 ### Multicriteria layout
 
 The multicriteria layout harness builds a problem of up to twelve nodes with arbitrary centres and sizes, a weighted stress term for every pair, up to sixteen crossing terms, radial terms on arbitrary ellipses, an arbitrary schedule and overlap removal on or off. It steps the layout 200 times, restores the best layout and checks:

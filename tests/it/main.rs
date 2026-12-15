@@ -31,6 +31,8 @@ mod test_constrained_stress;
 mod test_constrained_stress_webcola;
 mod test_coordinates;
 mod test_coverage_tarpaulin_gaps;
+mod test_crossing_minimal_position;
+mod test_crossing_minimal_position_ogdf;
 mod test_crouse;
 mod test_csr2d;
 mod test_csr2d_boundaries;

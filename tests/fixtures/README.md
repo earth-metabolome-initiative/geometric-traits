@@ -234,6 +234,17 @@ npm install --prefix /tmp/webcola webcola@3.4.0
 NODE_PATH=/tmp/webcola/node_modules node tests/fixtures/generate_constrained_stress_webcola.js tests/fixtures/constrained_stress_webcola.json.gz
 ```
 
+# Crossing-Minimal Position OGDF Fixtures
+
+`crossing_minimal_position_ogdf.json.gz` records the exact `CrossingMinimalPosition<CGAL::Gmpq>` of OGDF at commit `c2c9f516ea48d0436d3fa74b02db3868f9c0a9dc`, built with CGAL 5.6.1. It holds 387 moves, one for every node of degree at least two in 60 random drawings of 5 to 10 nodes in `[0, 20]²`, each with the drawing, the moved node, the unweighted crossings before and after the move and OGDF's new position inside the bounding box `[-5, 25]²`. In cases 23, 82 and 131 OGDF keeps a count that a position checked in exact rational arithmetic lowers.
+
+It is consumed by `tests/it/test_crossing_minimal_position_ogdf.rs`. Regenerate with OGDF built with `-DOGDF_INCLUDE_CGAL=ON` against CGAL, GMP and MPFR:
+
+```bash
+g++ -std=c++17 -O2 -fopenmp -I "$OGDF/include" -I "$OGDF_BUILD/include/ogdf-release" tests/fixtures/generate_crossing_minimal_position_ogdf.cpp -o generate "$OGDF_BUILD/libOGDF.a" "$OGDF_BUILD/libCOIN.a" -lmpfr -lgmp
+./generate | gzip -9 -n > tests/fixtures/crossing_minimal_position_ogdf.json.gz
+```
+
 # Multicriteria Layout Fixtures
 
 `multicriteria_layout_graphlayouts.json.gz` records, for four graphs with their target radii and starting positions, the graphlayouts radial stress layout (Brandes and Pich) and the crossing count of its SPX layout (Devkota et al.), consumed by `tests/it/test_multicriteria_layout.rs`. Regenerate it from `tests/fixtures` with:
