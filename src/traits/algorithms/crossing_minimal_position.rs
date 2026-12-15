@@ -234,12 +234,6 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
         &self.nodes
     }
 
-    /// The edges.
-    #[must_use]
-    pub fn edges(&self) -> &[[usize; 2]] {
-        &self.edges
-    }
-
     /// The drawing with the current centres.
     #[must_use]
     pub fn into_drawing(self) -> StraightLineDrawing<F> {
@@ -697,23 +691,18 @@ impl<F: Float> Hull<F> {
         for &point in &self.points[..self.len] {
             let offset = sub(point, apex);
             let length = norm(offset);
-            if length <= clearance {
-                continue;
-            }
             let angle = cross(reference, offset).atan2(dot(reference, offset));
-            let spread = (clearance / length).asin();
+            let spread = (clearance / length).min(F::one()).asin();
             lowest = lowest.min(angle - spread);
             highest = highest.max(angle + spread);
         }
         for angle in [lowest, highest] {
-            if angle.is_finite() {
-                let (sine, cosine) = angle.sin_cos();
-                let direction = [
-                    reference[0] * cosine - reference[1] * sine,
-                    reference[0] * sine + reference[1] * cosine,
-                ];
-                curves.lines.push(Line { point: apex, direction });
-            }
+            let (sine, cosine) = angle.sin_cos();
+            let direction = [
+                reference[0] * cosine - reference[1] * sine,
+                reference[0] * sine + reference[1] * cosine,
+            ];
+            curves.lines.push(Line { point: apex, direction });
         }
     }
 }

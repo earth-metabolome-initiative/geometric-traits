@@ -243,6 +243,21 @@ fn test_best_position_keeps_moved_edges_off_other_nodes() {
 }
 
 #[test]
+fn test_best_position_in_a_region_centred_on_a_neighbour() {
+    let drawing = StraightLineDrawing {
+        nodes: vec![point(0.0, 0.0), point(3.0, 0.0), point(3.0, 2.0)],
+        edges: vec![[0, 1]],
+    };
+    let solver = CrossingMinimalPosition::new(drawing, unit_weight).unwrap();
+    let placement = Placement {
+        preferred: [3.0, 0.0],
+        region: Region::Disc { center: [3.0, 0.0], radius: 1.0 },
+    };
+    let best = solver.best_position(0, &placement, CLEARANCE).unwrap().unwrap();
+    assert!((distance(best.position, [3.0, 0.0]) - CLEARANCE).abs() < 1e-9, "{best:?}");
+}
+
+#[test]
 fn test_best_position_keeps_rectangles_apart() {
     let drawing = StraightLineDrawing {
         nodes: vec![
