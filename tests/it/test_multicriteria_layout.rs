@@ -332,6 +332,7 @@ fn test_radial_term_alone_puts_every_node_on_its_ring() {
             ..MulticriteriaProblem::default()
         };
         let layout = run(problem, 500);
+        assert_eq!(layout.number_of_nodes(), 4);
         for (node, radius) in [0.0, 1.0, 2.0, 2.0].into_iter().enumerate() {
             let [x, y] = layout.position(node);
             let distance = (x / aspect).hypot(y);
@@ -544,6 +545,44 @@ fn test_crossing_weight_lowers_the_crossing_count_of_ringed_layouts() {
         let [without, with] = totals;
         assert!(with < without, "{}: {with} crossings with the term, {without} without", case.name);
     }
+}
+
+#[test]
+fn test_stress_between_coincident_nodes_has_a_finite_loss_and_no_gradient() {
+    let problem = MulticriteriaProblem {
+        nodes: vec![node(1.0, 1.0), node(1.0, 1.0)],
+        stress: vec![StressTerm { source: 0, destination: 1, distance: 2.0, weight: 0.5 }],
+        ..MulticriteriaProblem::default()
+    };
+    let layout = run(problem, 10);
+    let evaluation = layout.evaluate(Criterion::Stress);
+    assert_eq!(evaluation.loss, 2.0);
+    assert_eq!(evaluation.gradient, vec![[0.0, 0.0]; 2]);
+    assert_eq!(layout.positions(), &[[1.0, 1.0]; 2]);
+}
+
+#[test]
+fn test_learning_rate_decays_on_a_plateau_down_to_its_floor() {
+    let problem = MulticriteriaProblem {
+        nodes: vec![node(0.0, 0.0), node(3.0, 4.0)],
+        stress: vec![StressTerm { source: 0, destination: 1, distance: 5.0, weight: 1.0 }],
+        schedule: LearningSchedule {
+            learning_rate: 1.0,
+            decay: 0.5,
+            patience: 2,
+            minimum_learning_rate: 0.2,
+            ..LearningSchedule::default()
+        },
+        ..MulticriteriaProblem::default()
+    };
+    let mut layout = MulticriteriaLayout::new(problem).unwrap();
+    let rates: Vec<f64> = (0..13)
+        .map(|_| {
+            assert_eq!(layout.step(), 0.0);
+            layout.learning_rate()
+        })
+        .collect();
+    assert_eq!(rates, [1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.25, 0.25, 0.25, 0.2, 0.2, 0.2, 0.2]);
 }
 
 #[test]
