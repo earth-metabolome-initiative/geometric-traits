@@ -194,6 +194,18 @@ struct Pair<F> {
     weight: F,
 }
 
+impl<F: Float> Pair<F> {
+    /// The weight of the pair when the moved node at `position` crosses it,
+    /// else zero.
+    fn weight_at(&self, position: Point<F>) -> F {
+        if segments_meet(position, self.anchor, self.segment[0], self.segment[1]) {
+            self.weight
+        } else {
+            F::zero()
+        }
+    }
+}
+
 impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
     /// Validates the drawing.
     ///
@@ -389,12 +401,17 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
         total
     }
 
+    /// The endpoint of `edge` other than `node`.
+    fn neighbour(&self, edge: usize, node: usize) -> usize {
+        let [source, destination] = self.edges[edge];
+        if source == node { destination } else { source }
+    }
+
     /// The pairs of nonzero weight an edge of `node` may cross.
     fn pairs(&self, node: usize) -> Vec<Pair<F>> {
         let mut pairs = Vec::new();
         for &edge in &self.incident[node] {
-            let [source, destination] = self.edges[edge];
-            let other = if source == node { destination } else { source };
+            let other = self.neighbour(edge, node);
             for (index, &[a, b]) in self.edges.iter().enumerate() {
                 if [node, other].iter().any(|&shared| shared == a || shared == b) {
                     continue;
@@ -468,16 +485,15 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
         tolerance: F,
         region: Bounds<F>,
     ) -> Option<Vec<Obstacle<F>>> {
-        let two = F::one() + F::one();
-        let own = self.nodes[node].size.map(|extent| extent / two);
+        let own = self.nodes[node].size.map(half);
         let reach = region.radius + clearance;
         let mut obstacles = Vec::new();
         for (other, rectangle) in self.nodes.iter().enumerate() {
             if other == node {
                 continue;
             }
-            let half = rectangle.size.map(|extent| extent / two);
-            let hull = Hull::of_box(rectangle.center, [half[0] + own[0], half[1] + own[1]]);
+            let [width, height] = rectangle.size.map(half);
+            let hull = Hull::of_box(rectangle.center, [width + own[0], height + own[1]]);
             if hull.distance(region.center) < reach {
                 obstacles.push(Obstacle::Near(hull));
             }
@@ -487,24 +503,15 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
                 continue;
             }
             let mut corners = [[F::zero(); 2]; 8];
-            for (slot, corner) in corners.iter_mut().enumerate() {
-                let end = self.nodes[if slot < 4 { a } else { b }].center;
-                let x = if slot & 1 == 0 { -own[0] } else { own[0] };
-                let y = if slot & 2 == 0 { -own[1] } else { own[1] };
-                *corner = [end[0] + x, end[1] + y];
-            }
+            corners[..4].copy_from_slice(&box_corners(self.nodes[a].center, own));
+            corners[4..].copy_from_slice(&box_corners(self.nodes[b].center, own));
             let hull = Hull::of(&mut corners);
             if hull.distance(region.center) < reach {
                 obstacles.push(Obstacle::Near(hull));
             }
         }
-        let mut neighbours: Vec<usize> = self.incident[node]
-            .iter()
-            .map(|&edge| {
-                let [source, destination] = self.edges[edge];
-                if source == node { destination } else { source }
-            })
-            .collect();
+        let mut neighbours: Vec<usize> =
+            self.incident[node].iter().map(|&edge| self.neighbour(edge, node)).collect();
         neighbours.sort_unstable();
         neighbours.dedup();
         for &neighbour in &neighbours {
@@ -513,8 +520,7 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
                 if other == node || other == neighbour {
                     continue;
                 }
-                let half = rectangle.size.map(|extent| extent / two);
-                let hull = Hull::of_box(rectangle.center, half);
+                let hull = Hull::of_box(rectangle.center, rectangle.size.map(half));
                 let gap = hull.distance(apex);
                 if gap < clearance - tolerance {
                     return None;
@@ -536,13 +542,7 @@ fn least_crossings<F: Float>(pairs: &[Pair<F>]) -> F {
 
 /// Weighted crossings of the edges of a node placed at `position`.
 fn incident_crossings<F: Float>(pairs: &[Pair<F>], position: Point<F>) -> F {
-    pairs.iter().fold(F::zero(), |sum, pair| {
-        if segments_meet(position, pair.anchor, pair.segment[0], pair.segment[1]) {
-            sum + pair.weight
-        } else {
-            sum
-        }
-    })
+    pairs.iter().fold(F::zero(), |sum, pair| sum + pair.weight_at(position))
 }
 
 /// A set a valid position keeps the clearance from.
@@ -586,23 +586,12 @@ struct Hull<F> {
 
 impl<F: Float> Hull<F> {
     fn of_box(center: Point<F>, half: [F; 2]) -> Self {
-        let mut corners = [[F::zero(); 2]; 4];
-        for (slot, corner) in corners.iter_mut().enumerate() {
-            let x = if slot & 1 == 0 { -half[0] } else { half[0] };
-            let y = if slot & 2 == 0 { -half[1] } else { half[1] };
-            *corner = [center[0] + x, center[1] + y];
-        }
-        Self::of(&mut corners)
+        Self::of(&mut box_corners(center, half))
     }
 
     /// Convex hull by the monotone chain, dropping collinear points.
     fn of(points: &mut [Point<F>]) -> Self {
-        points.sort_by(|left, right| {
-            left[0]
-                .partial_cmp(&right[0])
-                .unwrap_or(Ordering::Equal)
-                .then(left[1].partial_cmp(&right[1]).unwrap_or(Ordering::Equal))
-        });
+        points.sort_by(|left, right| compare(left[0], right[0]).then(compare(left[1], right[1])));
         let mut chain = [[F::zero(); 2]; 17];
         let mut size = 0;
         for &point in points.iter() {
@@ -790,11 +779,9 @@ impl<F: Float> Candidate<F> {
     /// Orders by distance to the preferred position, then by coordinates,
     /// then by the order candidates are made.
     fn rank(&self, other: &Self) -> Ordering {
-        self.distance
-            .partial_cmp(&other.distance)
-            .unwrap_or(Ordering::Equal)
-            .then(self.point[0].partial_cmp(&other.point[0]).unwrap_or(Ordering::Equal))
-            .then(self.point[1].partial_cmp(&other.point[1]).unwrap_or(Ordering::Equal))
+        compare(self.distance, other.distance)
+            .then(compare(self.point[0], other.point[0]))
+            .then(compare(self.point[1], other.point[1]))
             .then(self.order.cmp(&other.order))
     }
 }
@@ -817,7 +804,7 @@ impl<F: Float> PartialOrd for Candidate<F> {
 /// first.
 impl<F: Float> Ord for Candidate<F> {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.estimate.partial_cmp(&self.estimate).unwrap_or(Ordering::Equal).then(other.rank(self))
+        compare(other.estimate, self.estimate).then(other.rank(self))
     }
 }
 
@@ -1025,9 +1012,7 @@ impl<'a, F: Float> Search<'a, F> {
         if points.is_empty() {
             return;
         }
-        points.sort_unstable_by(|left, right| {
-            left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal)
-        });
+        points.sort_unstable_by(|left, right| compare(left.0, right.0));
         let count = points.len();
         let (low, high) = (points[0].0, points[count - 1].0);
         let first_from = |at: F| points.partition_point(|&(along, ..)| along < at);
@@ -1040,7 +1025,7 @@ impl<'a, F: Float> Search<'a, F> {
         checked.resize(count, F::zero());
         let mut check = |pair: usize, from: usize, to: usize| {
             for (slot, &(_, point, _)) in checked[from..to].iter_mut().zip(&points[from..to]) {
-                *slot = *slot + self.meets(pair, point);
+                *slot = *slot + self.pairs[pair].weight_at(point);
             }
         };
         for &pair in &self.degenerate {
@@ -1128,17 +1113,6 @@ impl<'a, F: Float> Search<'a, F> {
         }
     }
 
-    /// The weight of `pair` when it crosses with the node at `point`, else
-    /// zero.
-    fn meets(&self, pair: usize, point: Point<F>) -> F {
-        let pair = &self.pairs[pair];
-        if segments_meet(point, pair.anchor, pair.segment[0], pair.segment[1]) {
-            pair.weight
-        } else {
-            F::zero()
-        }
-    }
-
     /// The valid candidate of least crossings, closest to the preferred
     /// position among them.
     fn select(mut self) -> Option<Point<F>> {
@@ -1185,8 +1159,7 @@ impl<F: Float> Bounds<F> {
         match region {
             Region::Disc { center, radius } => Self { region, center, radius },
             Region::Rectangle { center, size } => {
-                let two = F::one() + F::one();
-                Self { region, center, radius: size[0].hypot(size[1]) / two }
+                Self { region, center, radius: half(size[0].hypot(size[1])) }
             }
         }
     }
@@ -1195,9 +1168,8 @@ impl<F: Float> Bounds<F> {
         match self.region {
             Region::Disc { center, radius } => norm(sub(point, center)) <= radius + tolerance,
             Region::Rectangle { center, size } => {
-                let two = F::one() + F::one();
                 (0..2)
-                    .all(|axis| (point[axis] - center[axis]).abs() <= size[axis] / two + tolerance)
+                    .all(|axis| (point[axis] - center[axis]).abs() <= half(size[axis]) + tolerance)
             }
         }
     }
@@ -1211,10 +1183,9 @@ impl<F: Float> Bounds<F> {
                 if length <= radius { point } else { add(center, scale(offset, radius / length)) }
             }
             Region::Rectangle { center, size } => {
-                let two = F::one() + F::one();
                 [0, 1].map(|axis| {
-                    let half = size[axis] / two;
-                    point[axis].max(center[axis] - half).min(center[axis] + half)
+                    let extent = half(size[axis]);
+                    point[axis].max(center[axis] - extent).min(center[axis] + extent)
                 })
             }
         }
@@ -1224,8 +1195,7 @@ impl<F: Float> Bounds<F> {
         match self.region {
             Region::Disc { center, radius } => curves.circles.push(Circle { center, radius }),
             Region::Rectangle { center, size } => {
-                let two = F::one() + F::one();
-                let [x, y] = [size[0] / two, size[1] / two];
+                let [x, y] = size.map(half);
                 for (point, direction) in [
                     ([center[0] - x, center[1]], [F::zero(), F::one()]),
                     ([center[0] + x, center[1]], [F::zero(), F::one()]),
@@ -1247,6 +1217,25 @@ impl<F: Float> Bounds<F> {
         distance <= self.radius + circle.radius + tolerance
             && distance + self.radius + tolerance >= circle.radius
     }
+}
+
+/// Orders two values, taking incomparable ones as equal.
+fn compare<F: Float>(left: F, right: F) -> Ordering {
+    left.partial_cmp(&right).unwrap_or(Ordering::Equal)
+}
+
+fn half<F: Float>(value: F) -> F {
+    value / (F::one() + F::one())
+}
+
+/// The corners of the axis-aligned box of half extents `extent` around
+/// `center`.
+fn box_corners<F: Float>(center: Point<F>, extent: [F; 2]) -> [Point<F>; 4] {
+    core::array::from_fn(|slot| {
+        let x = if slot & 1 == 0 { -extent[0] } else { extent[0] };
+        let y = if slot & 2 == 0 { -extent[1] } else { extent[1] };
+        [center[0] + x, center[1] + y]
+    })
 }
 
 fn sub<F: Float>(left: Point<F>, right: Point<F>) -> Point<F> {
