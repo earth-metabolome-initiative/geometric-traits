@@ -4641,8 +4641,6 @@ pub struct FuzzCrossingMinimalPositionCase {
     pub placements: Vec<Placement<f64>>,
     /// Positive clearance.
     pub clearance: f64,
-    /// What valid positions keep the clearance from.
-    pub validity: Validity,
 }
 
 impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
@@ -4679,22 +4677,17 @@ impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
             edge_weights.push(u8::arbitrary(u)?);
         }
         let clearance = f64::from(u.int_in_range(1_u8..=64)?) / 64.0;
-        let validity = if bool::arbitrary(u)? {
-            Validity::RectanglesApart
-        } else {
-            Validity::EdgesClearRectangles
-        };
         Ok(Self {
             drawing: StraightLineDrawing { nodes, edges },
             edge_weights,
             placements,
             clearance,
-            validity,
         })
     }
 }
 
-/// Check crossing-minimal position invariants on arbitrary input.
+/// Check crossing-minimal position invariants on arbitrary input under every
+/// [`Validity`].
 ///
 /// Verifies:
 /// - the valid drawing is accepted and its weighted crossings are finite and
@@ -4708,6 +4701,15 @@ impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
 /// Panics if any invariant is violated.
 #[inline]
 pub fn check_crossing_minimal_position_invariants(case: &FuzzCrossingMinimalPositionCase) {
+    for validity in [Validity::EdgesClearRectangles, Validity::RectanglesApart] {
+        check_crossing_minimal_position_invariants_under(case, validity);
+    }
+}
+
+fn check_crossing_minimal_position_invariants_under(
+    case: &FuzzCrossingMinimalPositionCase,
+    validity: Validity,
+) {
     let weights = &case.edge_weights;
     let weight = |first: usize, second: usize| {
         assert!(first < second, "weight called with {first} and {second}");
@@ -4715,7 +4717,7 @@ pub fn check_crossing_minimal_position_invariants(case: &FuzzCrossingMinimalPosi
     };
     let mut solver = CrossingMinimalPosition::new(case.drawing.clone(), weight)
         .expect("valid drawing")
-        .with_validity(case.validity);
+        .with_validity(validity);
     let crossings = solver.crossings();
     assert!(crossings.is_finite() && crossings >= 0.0, "crossings {crossings}");
     for (node, placement) in case.placements.iter().enumerate() {
