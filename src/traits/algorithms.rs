@@ -23,6 +23,8 @@ pub use multicriteria_layout::{
     MulticriteriaLayout, MulticriteriaLayoutError, MulticriteriaProblem,
 };
 #[cfg(feature = "alloc")]
+mod plane;
+#[cfg(feature = "alloc")]
 mod separation;
 #[cfg(feature = "alloc")]
 pub(crate) mod union_find;
