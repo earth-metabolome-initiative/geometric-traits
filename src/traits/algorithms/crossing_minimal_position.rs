@@ -1102,20 +1102,18 @@ impl<'a, F: Float> Search<'a, F> {
             }
         }
         let mut counted = F::zero();
-        let mut lowest: Option<(F, Point<F>)> = None;
+        let mut lowest = (F::zero(), points[0].1);
         for (index, &(_, point, order)) in points.iter().enumerate() {
             counted = counted + steps[index];
             let estimate = counted + checked[index];
-            if lowest.is_none_or(|(least, _)| estimate < least) {
-                lowest = Some((estimate, point));
+            if index == 0 || estimate < lowest.0 {
+                lowest = (estimate, point);
             }
             self.offer(point, estimate, order);
         }
         self.steps = steps;
         self.checked = checked;
-        if let Some((estimate, point)) = lowest {
-            self.tighten(estimate, point);
-        }
+        self.tighten(lowest.0, lowest.1);
     }
 
     /// Lowers the bound to the crossings at `point` when it is valid and
@@ -1323,4 +1321,35 @@ fn segments_meet<F: Float>(p: Point<F>, q: Point<F>, r: Point<F>, s: Point<F>) -
         || (second == 0 && within_bounds(p, q, s))
         || (third == 0 && within_bounds(r, s, p))
         || (fourth == 0 && within_bounds(r, s, q))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BinaryHeap, vec, vec::Vec};
+
+    use super::Candidate;
+
+    fn candidate(estimate: f64, distance: f64, order: usize) -> Candidate<f64> {
+        Candidate { estimate, distance, point: [0.0, 0.0], order }
+    }
+
+    #[test]
+    fn heap_pops_least_estimate_then_closest_then_earliest() {
+        let mut heap = BinaryHeap::from(vec![
+            candidate(2.0, 0.0, 0),
+            candidate(1.0, 3.0, 1),
+            candidate(1.0, 1.0, 3),
+            candidate(1.0, 1.0, 2),
+        ]);
+        let popped: Vec<usize> =
+            core::iter::from_fn(|| heap.pop()).map(|candidate| candidate.order).collect();
+        assert_eq!(popped, [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn candidates_are_equal_only_when_every_key_is() {
+        assert_eq!(candidate(1.0, 1.0, 0), candidate(1.0, 1.0, 0));
+        assert_ne!(candidate(1.0, 1.0, 0), candidate(1.0, 1.0, 1));
+        assert_ne!(candidate(1.0, 1.0, 0), candidate(2.0, 1.0, 0));
+    }
 }
