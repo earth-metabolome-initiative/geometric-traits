@@ -29,7 +29,7 @@ use crate::{
                 LayoutNode, SeparationConstraint, StressTerm,
             },
             crossing_minimal_position::{
-                CrossingMinimalPosition, Placement, Region, StraightLineDrawing,
+                CrossingMinimalPosition, Placement, Region, StraightLineDrawing, Validity,
             },
             multicriteria_layout::{
                 Criterion, CrossingTerm, MulticriteriaLayout, MulticriteriaProblem, RadialTerm,
@@ -4641,6 +4641,8 @@ pub struct FuzzCrossingMinimalPositionCase {
     pub placements: Vec<Placement<f64>>,
     /// Positive clearance.
     pub clearance: f64,
+    /// What valid positions keep the clearance from.
+    pub validity: Validity,
 }
 
 impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
@@ -4677,11 +4679,17 @@ impl<'a> Arbitrary<'a> for FuzzCrossingMinimalPositionCase {
             edge_weights.push(u8::arbitrary(u)?);
         }
         let clearance = f64::from(u.int_in_range(1_u8..=64)?) / 64.0;
+        let validity = if bool::arbitrary(u)? {
+            Validity::RectanglesApart
+        } else {
+            Validity::EdgesClearRectangles
+        };
         Ok(Self {
             drawing: StraightLineDrawing { nodes, edges },
             edge_weights,
             placements,
             clearance,
+            validity,
         })
     }
 }
@@ -4705,8 +4713,9 @@ pub fn check_crossing_minimal_position_invariants(case: &FuzzCrossingMinimalPosi
         assert!(first < second, "weight called with {first} and {second}");
         f64::from(weights[first].wrapping_add(weights[second]) % 4)
     };
-    let mut solver =
-        CrossingMinimalPosition::new(case.drawing.clone(), weight).expect("valid drawing");
+    let mut solver = CrossingMinimalPosition::new(case.drawing.clone(), weight)
+        .expect("valid drawing")
+        .with_validity(case.validity);
     let crossings = solver.crossings();
     assert!(crossings.is_finite() && crossings >= 0.0, "crossings {crossings}");
     for (node, placement) in case.placements.iter().enumerate() {

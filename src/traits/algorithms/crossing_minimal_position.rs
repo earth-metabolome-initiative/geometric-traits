@@ -9,17 +9,19 @@
 //! node fixed, to the valid position of least weighted crossings closest to a
 //! preferred position, as the vertex movement heuristic of Radermacher,
 //! Reichard, Rutter and Wagner (2019, <https://doi.org/10.1145/3325861>) does.
-//! A position is valid when it lies in the region, the node rectangle keeps
-//! the clearance from every other rectangle and from every edge of other
-//! nodes, and every edge of the node keeps it from every rectangle other than
-//! those of its endpoints.
+//! A position is valid when it lies in the region and keeps the clearance
+//! from the sets its [`Validity`] names. By default the node rectangle keeps
+//! it from every other rectangle and from every edge of other nodes, and every
+//! edge of the node from every rectangle other than those of its endpoints.
+//! Under [`Validity::RectanglesApart`] edges may pass over rectangles.
 //!
 //! The crossings of the moved node change only where one of its edges passes
-//! through a node or where it lies on an edge, so they are constant around
-//! every valid position. The closest valid point of each part of the valid set
-//! is then the preferred position, a projection of it onto a boundary curve of
-//! the valid set, or an intersection of two boundary curves, and the solver
-//! checks every such candidate. It is deterministic.
+//! through the centre of another node or where its centre lies on an edge,
+//! so they are constant around every valid position. The closest valid point
+//! of each part of the valid set is then the preferred position, a projection
+//! of it onto a boundary curve of the valid set, or an intersection of two
+//! boundary curves, and the solver checks every such candidate. It is
+//! deterministic.
 //!
 //! # Example
 //!
@@ -110,6 +112,21 @@ pub struct Placement<F> {
     pub region: Region<F>,
 }
 
+/// What a valid position of a moved node keeps the clearance from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Validity {
+    /// The node rectangle keeps the clearance from every other rectangle and
+    /// from every edge of other nodes, and every edge of the node keeps it
+    /// from every rectangle other than those of its endpoints.
+    #[default]
+    EdgesClearRectangles,
+    /// The node rectangle keeps the clearance from every other rectangle, the
+    /// node centre from every edge of other nodes, and every edge of the node
+    /// from the centre of every node other than its endpoints, for drawings
+    /// that route edges around rectangles.
+    RectanglesApart,
+}
+
 /// A node position and the weighted crossings of the drawing with the node
 /// there.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,6 +201,7 @@ pub struct CrossingMinimalPosition<F, W> {
     edges: Vec<[usize; 2]>,
     incident: Vec<Vec<usize>>,
     weight: W,
+    validity: Validity,
 }
 
 /// An edge of the moved node against an edge it may cross, as the fixed end
@@ -238,7 +256,14 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
             incident[source].push(edge);
             incident[destination].push(edge);
         }
-        Ok(Self { nodes, edges, incident, weight })
+        Ok(Self { nodes, edges, incident, weight, validity: Validity::default() })
+    }
+
+    /// The solver with the positions it returns valid under `validity`.
+    #[must_use]
+    pub fn with_validity(mut self, validity: Validity) -> Self {
+        self.validity = validity;
+        self
     }
 
     /// The node rectangles at their current centres.
@@ -486,6 +511,13 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
         tolerance: F,
         region: Bounds<F>,
     ) -> Option<Vec<Obstacle<F>>> {
+        // Half extents of the rectangles that edges keep the clearance from.
+        let cleared = |index: usize| {
+            match self.validity {
+                Validity::EdgesClearRectangles => self.nodes[index].size.map(half),
+                Validity::RectanglesApart => [F::zero(); 2],
+            }
+        };
         let own = self.nodes[node].size.map(half);
         let reach = region.radius + clearance;
         let mut obstacles = Vec::new();
@@ -499,13 +531,14 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
                 obstacles.push(Obstacle::Near(hull));
             }
         }
+        let cleared_own = cleared(node);
         for &[a, b] in &self.edges {
             if a == node || b == node {
                 continue;
             }
             let mut corners = [[F::zero(); 2]; 8];
-            corners[..4].copy_from_slice(&box_corners(self.nodes[a].center, own));
-            corners[4..].copy_from_slice(&box_corners(self.nodes[b].center, own));
+            corners[..4].copy_from_slice(&box_corners(self.nodes[a].center, cleared_own));
+            corners[4..].copy_from_slice(&box_corners(self.nodes[b].center, cleared_own));
             let hull = Hull::of(&mut corners);
             if hull.distance(region.center) < reach {
                 obstacles.push(Obstacle::Near(hull));
@@ -521,7 +554,7 @@ impl<F: Float, W: Fn(usize, usize) -> F> CrossingMinimalPosition<F, W> {
                 if other == node || other == neighbour {
                     continue;
                 }
-                let hull = Hull::of_box(rectangle.center, rectangle.size.map(half));
+                let hull = Hull::of_box(rectangle.center, cleared(other));
                 let gap = hull.distance(apex);
                 if gap < clearance - tolerance {
                     return None;
